@@ -13,6 +13,8 @@ data class InitializeParams(
     val testTimeoutSeconds: Int? = null,
     /** Collect line coverage (needs dotnet-coverage); null = engine default (on). */
     val coverage: Boolean? = null,
+    /** Run every test after this many seconds without a save, once a selective run has happened; 0 = never, null = engine default (300). */
+    val idleFullRunSeconds: Int? = null,
 )
 
 data class InitializeResult(val protocolVersion: Int, val repoRoot: String, val mirrorRoot: String)

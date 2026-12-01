@@ -20,6 +20,10 @@ class NoCrunchConfigurable(private val project: Project) : BoundConfigurable("No
                 intTextField(0..86_400).bindIntText({ state.testTimeoutSeconds }, { state.testTimeoutSeconds = it })
                     .comment("A test run that reports no result for this long is stopped and its unfinished tests fail.")
             }
+            row("Full rerun after idle (seconds, 0 = off):") {
+                intTextField(0..86_400).bindIntText({ state.idleFullRunSeconds }, { state.idleFullRunSeconds = it })
+                    .comment("After an edit reruns only the tests that cover it, everything is tested once you stop saving for this long. Changes apply after the engine restarts.")
+            }
             row {
                 checkBox("Collect line coverage").bindSelected({ state.enableCoverage }, { state.enableCoverage = it })
                     .comment("Shows which lines tests cover, as dots in the editor. Needs the dotnet-coverage tool; changes apply after the engine restarts.")

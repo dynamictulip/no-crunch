@@ -4,7 +4,8 @@ Lightweight, NCrunch-style continuous testing for .NET in **JetBrains Rider on m
 
 Save a file and No Crunch rebuilds only the projects your change affects and reruns their tests. All of this happens in an isolated mirror of your repo, so it never touches Rider's own `bin`/`obj` and never blocks the IDE.
 
-- **Project-level impact detection.** A change reruns the tests in the owning project and every test project that depends on it. Changes to repo-wide build files rerun everything.
+- **Project-level impact detection.** A change rebuilds the owning project and everything that depends on it, and reruns the tests of every test project that depends on it. Changes to repo-wide build files rerun everything.
+- **Only the tests that cover your edit.** With line coverage on, an edit to a production class reruns just the test classes that hit that class, in every affected test project; coverage from those runs keeps the data current. It falls back to the whole test project whenever it can't be sure: no coverage pass yet, stale or out-of-date coverage, a new or non-C# file, an edit it can't place in one class (it then reruns every test class that hit the file), or after a large change or a second save while a run was in progress. Test classes with a failing test always rerun, and so does a test class you edit. Once you stop saving for a while (default 5 minutes, setting **Full rerun after idle**), everything runs again; the toolbar's Run All Tests does that on demand.
 - **Isolated builds.** The repo is mirrored into `.nocrunch/<Solution>/mirror/` and each project is built on its own with `BuildProjectReferences=false`, so one broken project doesn't stop unrelated ones.
 - **What gets mirrored.** Everything except `bin`, `obj`, `.git`, `.idea`, `.vs`, `TestResults`, `node_modules` and **git-ignored directories** (caches, artifacts). Git-ignored *files*, such as `appsettings.Development.json`, are still copied because tests often need them.
 - **Microsoft.Testing.Platform (MTP).** Test apps are driven in MTP server mode (JSON-RPC), so you get per-test results, locations and stack traces.
@@ -29,7 +30,7 @@ JAVA_HOME=~/Applications/Rider.app/Contents/jbr/Contents/Home ./gradlew buildPlu
 
 Then in Rider: **Settings → Plugins → ⚙ → Install Plugin from Disk…** and pick `plugin/build/distributions/no-crunch-rider-<version>.zip`.
 
-Open a solution and the **No Crunch** tool window (bottom) and status bar widget appear. Settings are under **Settings → Tools → No Crunch**: debounce, parallelism and the `dotnet` path.
+Open a solution and the **No Crunch** tool window (bottom) and status bar widget appear. Settings are under **Settings → Tools → No Crunch**: debounce, parallelism, the test timeout, the idle full-rerun delay and the `dotnet` path.
 
 ## What it changes on your machine
 
@@ -41,7 +42,7 @@ Open a solution and the **No Crunch** tool window (bottom) and status bar widget
 ## Known gaps (MVP)
 
 - **Runs on save, not as you type.** Rider's idle autosave makes this close.
-- **Project-level impact only.** Coverage-based selection of individual tests is planned.
+- **Selection is per test class, not per test or line.** An edit reruns every test in each test class that hit the edited class.
 - **Snapshot and approval tests** (Verify, Shouldly `ShouldMatchApproved`) write `.received` files inside the mirror. Shouldly's normal assertion messages work fine.
 - **VSTest test projects** aren't run.
 

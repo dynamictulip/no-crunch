@@ -16,6 +16,11 @@ class NoCrunchSettingsStateTest {
     }
 
     @Test
+    fun idle_full_run_defaults_to_300_seconds() {
+        assertEquals(300, NoCrunchSettingsState().idleFullRunSeconds)
+    }
+
+    @Test
     fun enable_coverage_defaults_on() {
         assertTrue(NoCrunchSettingsState().enableCoverage)
     }
