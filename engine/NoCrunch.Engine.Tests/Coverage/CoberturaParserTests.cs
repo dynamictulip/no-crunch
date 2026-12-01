@@ -40,6 +40,33 @@ public class CoberturaParserTests
         Assert.AreEqual(0, CoberturaParser.Parse("").Count);
     }
 
+    private static string Named(string name, string file, params (int line, int hits)[] lines) =>
+        $"<class name=\"{System.Security.SecurityElement.Escape(name)}\" filename=\"{file}\"><lines>{string.Join("", lines.Select(l => $"<line number=\"{l.line}\" hits=\"{l.hits}\"/>"))}</lines></class>";
+
+    [TestMethod]
+    [DataRow("N.Outer/<>c__DisplayClass0_0", "N.Outer")]
+    [DataRow("N.Outer/<M>d__1", "N.Outer")]
+    [DataRow("N.Outer/Inner", "N.Outer")]
+    [DataRow("N.Outer", "N.Outer")]
+    public void TopLevelType_rolls_nested_and_generated_classes_up(string name, string expected) =>
+        Assert.AreEqual(expected, CoberturaParser.TopLevelType(name));
+
+    [TestMethod]
+    public void ParseClasses_returns_one_entry_per_class_and_file()
+    {
+        var xml = Report("",
+            Named("N.A", "/m/A.cs", (1, 1), (2, 0)) + Named("N.A/<M>d__1", "/m/A.cs", (3, 4)) + Named("N.B", "/m/B.cs", (1, 0)));
+
+        var classes = CoberturaParser.ParseClasses(xml);
+
+        Assert.AreEqual(2, classes.Count);
+        var a = classes.Single(c => c.Class == "N.A");
+        Assert.AreEqual("/m/A.cs", a.File);
+        CollectionAssert.AreEquivalent(new[] { 1, 2, 3 }, a.Executable.ToArray());
+        CollectionAssert.AreEquivalent(new[] { 1, 3 }, a.Hit.ToArray());
+        Assert.AreEqual("/m/B.cs", classes.Single(c => c.Class == "N.B").File);
+    }
+
     [TestMethod]
     public void A_leading_byte_order_mark_is_tolerated()
     {
