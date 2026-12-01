@@ -37,11 +37,15 @@ internal sealed class ResultBook
             return _results.Values.Where(r => r.State == TestState.Failed).Select(r => r.Id.Project).ToHashSet(StringComparer.Ordinal);
     }
 
-    /// <summary>The test classes of the project that have a failing test.</summary>
-    public IReadOnlySet<string> FailingClasses(string project)
+    /// <summary>
+    /// The test classes of the project with a test that has no settled good result: failed, or still stale, queued or running
+    /// (e.g. after a crashed host). A selective run adds these, so they don't wait for the next full run.
+    /// </summary>
+    public IReadOnlySet<string> ClassesToRerun(string project)
     {
         lock (_lock)
-            return _results.Values.Where(r => r.Id.Project == project && r.State == TestState.Failed).Select(r => ClassOf(r.Id)).ToHashSet(StringComparer.Ordinal);
+            return _results.Values.Where(r => r.Id.Project == project && r.State is TestState.Failed or TestState.Stale or TestState.Queued or TestState.Running)
+                .Select(r => ClassOf(r.Id)).ToHashSet(StringComparer.Ordinal);
     }
 
     /// <summary>The test classes of the project with a test declared in this file (<paramref name="repoPath"/> as results report it).</summary>

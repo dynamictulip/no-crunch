@@ -56,12 +56,21 @@ public class ResultBookTests
     }
 
     [TestMethod]
-    public void Failing_classes_and_classes_declared_in_a_file_are_answered_from_the_results()
+    public void Classes_to_rerun_include_failed_stale_queued_and_running_tests_but_not_passed_ones()
+    {
+        var q = new TestId(P, "Q", "Q", "Q");
+        var r = new TestId(P, "R", "R", "R");
+        var book = With(U(A, TestState.Failed), U(X, TestState.Passed), U(q, TestState.Stale), U(r, TestState.Running));
+
+        CollectionAssert.AreEquivalent(new[] { "T", "Q", "R" }, book.ClassesToRerun(P).ToArray());
+        Assert.AreEqual(0, book.ClassesToRerun("tests/Other/Other.csproj").Count);
+    }
+
+    [TestMethod]
+    public void Classes_declared_in_a_file_are_answered_from_the_results()
     {
         var book = With(U(A, TestState.Failed) with { FilePath = "/r/a.cs" }, U(X, TestState.Passed) with { FilePath = "/r/x.cs" });
 
-        CollectionAssert.AreEquivalent(new[] { "T" }, book.FailingClasses(P).ToArray());
-        Assert.AreEqual(0, book.FailingClasses("tests/Other/Other.csproj").Count);
         CollectionAssert.AreEquivalent(new[] { "U" }, book.TestClassesDeclaredIn(P, "/r/x.cs").ToArray());
         Assert.AreEqual(0, book.TestClassesDeclaredIn(P, "/r/none.cs").Count);
     }

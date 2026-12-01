@@ -45,8 +45,14 @@ internal static class TestSelector
             if (!pass.FileHashes.TryGetValue(edit.RepoRelativePath, out var passHash) || ContentHash.Of(edit.OldText) != passHash)
                 return Whole($"the previous text of {edit.RepoRelativePath} does not match the coverage pass");
 
+            if (!pass.Executable.TryGetValue(edit.RepoRelativePath, out var executable)) return Whole($"{edit.RepoRelativePath} has no executable lines recorded");
+            // Comments and blank lines change nothing for other classes. Any other edit that touches no executable line
+            // (a constant, an enum member, an attribute, a signature, a using) can reach callers that never ran this class.
+            var inert = SameCode(edit.OldText, edit.NewText);
             foreach (var span in LineDiff.ChangedOldSpans(edit.OldText, edit.NewText))
             {
+                if (!inert && !Enumerable.Range(span.First, span.Last - span.First + 1).Any(executable.Contains))
+                    return Whole($"the edit to {edit.RepoRelativePath} touches no executable code");
                 var containing = inFile.Where(r => r.FirstLine <= span.First && span.Last <= r.LastLine).ToList();
                 // An edit that sits in exactly one class selects that class; anything else selects every class in the file.
                 foreach (var r in containing.Count == 1 ? containing : inFile) selected.Add(r.Class);
@@ -62,6 +68,14 @@ internal static class TestSelector
         }
         return testClasses.Count == 0 ? Whole("nothing to select") : new TestSelection.Classes(testClasses);
     }
+
+    /// <summary>True when the two texts differ only in comments, blank lines and lone braces.</summary>
+    private static bool SameCode(string oldText, string newText) =>
+        Code(oldText).SequenceEqual(Code(newText), StringComparer.Ordinal);
+
+    private static IEnumerable<string> Code(string text) =>
+        text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Select(l => l.Trim())
+            .Where(l => l.Length > 0 && !l.StartsWith("//", StringComparison.Ordinal) && l is not ("{" or "}"));
 
     private static TestSelection Whole(string reason) => new TestSelection.Whole(reason);
 }

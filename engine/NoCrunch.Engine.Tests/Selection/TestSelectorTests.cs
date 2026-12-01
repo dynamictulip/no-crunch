@@ -30,11 +30,18 @@ public class TestSelectorTests
         new(testClass, new Dictionary<string, IReadOnlySet<int>>(), production.ToHashSet());
 
     /// <summary>Ns.A is lines 3-10 of F.cs, Ns.B 12-20, Ns.C 22-25 (no test hits it); Ns.P is lines 3-6 of both P1.cs and P2.cs.</summary>
-    private static TestProjectPass Pass() => new(
+    private static TestProjectPass Pass(string? text = null) => new(
         "tests/T.csproj",
         [Hits("TA", "Ns.A"), Hits("TB", "Ns.B"), Hits("TAB", "Ns.A", "Ns.B"), Hits("TP", "Ns.P")],
-        new Dictionary<string, IReadOnlySet<int>>(), new Dictionary<string, IReadOnlySet<int>>(), new HashSet<string>(),
-        new Dictionary<string, string> { [F] = ContentHash.Of(Text()), [P1] = ContentHash.Of(Text()), [P2] = ContentHash.Of(Text()) },
+        new Dictionary<string, IReadOnlySet<int>>
+        {
+            // Lines 4 and 14 are declarations with no executable code (a constant, say).
+            [F] = Enumerable.Range(3, 8).Concat(Enumerable.Range(12, 9)).Concat(Enumerable.Range(22, 4)).Where(l => l is not (4 or 14)).ToHashSet(),
+            [P1] = Enumerable.Range(3, 4).ToHashSet(),
+            [P2] = Enumerable.Range(3, 4).ToHashSet(),
+        },
+        new Dictionary<string, IReadOnlySet<int>>(), new HashSet<string>(),
+        new Dictionary<string, string> { [F] = ContentHash.Of(text ?? Text()), [P1] = ContentHash.Of(Text()), [P2] = ContentHash.Of(Text()) },
         new HashSet<string> { "src/Prod.csproj" },
         ClassRanges: new Dictionary<string, IReadOnlyList<ClassRange>>
         {
@@ -67,11 +74,23 @@ public class TestSelectorTests
 
     [TestMethod]
     public void Edit_inside_another_class_selects_its_tests() =>
-        AssertClasses(Select(Pass(), [EditF(Replace(Text(), 14, "changed"))]), "TB", "TAB");
+        AssertClasses(Select(Pass(), [EditF(Replace(Text(), 15, "changed"))]), "TB", "TAB");
 
     [TestMethod]
-    public void Using_line_edit_selects_file_level() =>
-        AssertClasses(Select(Pass(), [EditF(Replace(Text(), 1, "changed"))]), "TA", "TB", "TAB");
+    public void Using_line_edit_touches_no_executable_code_so_is_whole() =>
+        AssertWhole(Select(Pass(), [EditF(Replace(Text(), 1, "changed"))]), "executable");
+
+    [TestMethod]
+    public void A_constant_edit_inside_a_class_is_whole_because_callers_that_never_run_the_class_are_affected() =>
+        AssertWhole(Select(Pass(), [EditF(Replace(Text(), 4, "changed"))]), "executable");
+
+    [TestMethod]
+    public void A_comment_only_edit_is_not_treated_as_a_code_change()
+    {
+        var old = Replace(Text(), 1, "// header");
+
+        AssertClasses(Select(Pass(old), [EditF(Replace(old, 1, "// header v2"), oldText: old)]), "TA", "TB", "TAB");
+    }
 
     [TestMethod]
     public void Insert_outside_any_class_selects_file_level() =>

@@ -471,7 +471,7 @@ public sealed class EngineCore(
         }
 
         var selection = TestSelector.Select(_coverage.PassFor(testProject), productionEdits, editedTestClasses,
-            _results.FailingClasses(testProject), CurrentHash);
+            _results.ClassesToRerun(testProject), CurrentHash);
         if (selection is TestSelection.Classes selected)
         {
             notes.Add($"Running {selected.TestClasses.Count} test class(es) in {testProject}: {string.Join(", ", selected.TestClasses.Order(StringComparer.Ordinal))}.");
