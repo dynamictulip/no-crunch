@@ -32,6 +32,11 @@ internal sealed record CyclePlan(
     IReadOnlySet<string> RunFirst,
     IReadOnlyList<ProjectInfo> TestProjects)
 {
+    private static readonly IReadOnlyDictionary<string, IReadOnlySet<string>> NoSelection = new Dictionary<string, IReadOnlySet<string>>();
+
+    /// <summary>Test projects that run only some test classes (project → classes). Absent projects run all their tests.</summary>
+    public IReadOnlyDictionary<string, IReadOnlySet<string>> Selected { get; init; } = NoSelection;
+
     public bool IsEmpty => Build.Count == 0;
 
     /// <summary>Projects whose results go stale: a manual-only project keeps the results of tests it doesn't run.</summary>
@@ -44,8 +49,10 @@ internal static class CyclePlanner
     /// <param name="unhealthy">Projects whose last build failed.</param>
     /// <param name="builtThisSession">Projects with build outputs from this session.</param>
     /// <param name="failing">Projects with failing tests.</param>
+    /// <param name="selectClasses">For a test project that is dirty only because of changed files: the test classes to run, or null for all of them.</param>
     public static CyclePlan Plan(CycleRequest request, ProjectGraph graph, ExclusionSet exclusions,
-        IReadOnlySet<string> unhealthy, IReadOnlySet<string> builtThisSession, IReadOnlySet<string> failing)
+        IReadOnlySet<string> unhealthy, IReadOnlySet<string> builtThisSession, IReadOnlySet<string> failing,
+        Func<string, IReadOnlySet<string>?>? selectClasses = null)
     {
         var dirty = new HashSet<string>(request.Projects, StringComparer.Ordinal);
         dirty.UnionWith(graph.DirtyProjects(request.ChangedFiles));
@@ -71,8 +78,27 @@ internal static class CyclePlanner
         var closure = graph.WithReferences(dirty);
         dirty.UnionWith(closure.Where(p => unhealthy.Contains(p) || !builtThisSession.Contains(p)));
 
-        return new CyclePlan(dirty, manualOnly, skipped, closure.Concat(dirty).ToHashSet(StringComparer.Ordinal), runKeys, failing,
-            graph.InBuildOrder(dirty).Where(p => p.IsTestProject).ToList());
+        var testProjects = graph.InBuildOrder(dirty).Where(p => p.IsTestProject).ToList();
+        return new CyclePlan(dirty, manualOnly, skipped, closure.Concat(dirty).ToHashSet(StringComparer.Ordinal), runKeys, failing, testProjects)
+        {
+            Selected = Select(request, graph, testProjects, unhealthy, selectClasses),
+        };
+    }
+
+    /// <summary>Only a test project dirty through changed files alone gets a selection: not one that was asked for, is rerun after a failed build, or has a broken reference.</summary>
+    private static IReadOnlyDictionary<string, IReadOnlySet<string>> Select(CycleRequest request, ProjectGraph graph,
+        IReadOnlyList<ProjectInfo> testProjects, IReadOnlySet<string> unhealthy, Func<string, IReadOnlySet<string>?>? selectClasses)
+    {
+        var selected = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal);
+        if (selectClasses is null || request.All) return selected;
+        var changed = graph.DirtyProjects(request.ChangedFiles);
+        foreach (var p in testProjects.Where(p => p.IsMtp))
+        {
+            var path = p.RepoRelativePath;
+            if (!changed.Contains(path) || request.Projects.Contains(path) || graph.WithReferences([path]).Any(unhealthy.Contains)) continue;
+            if (selectClasses(path) is { Count: > 0 } classes) selected[path] = classes;
+        }
+        return selected;
     }
 
     /// <summary>

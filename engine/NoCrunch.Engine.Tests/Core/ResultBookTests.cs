@@ -26,6 +26,36 @@ public class ResultBookTests
 
     private static Dictionary<string, TestResultUpdate> ByKey(ResultBook book) => book.All().ToDictionary(r => r.Id.Key);
 
+    private static readonly TestId X = new(P, "U", "X", "X");
+
+    [TestMethod]
+    public void A_selective_run_leaves_other_classes_results_and_tags_the_rest_auto()
+    {
+        var book = With(U(A, TestState.Failed, message: "boom"), U(X, TestState.Passed));
+        var run = book.StartRun(P, new HashSet<string>(), new HashSet<string>(), manualOnly: false, selectedClasses: new HashSet<string> { "T" });
+
+        var shown = run.Discovered([U(A, TestState.Queued), U(X, TestState.Excluded)]);
+
+        CollectionAssert.AreEqual(new[] { A.Key }, shown.Select(r => r.Id.Key).ToArray());
+        var byKey = ByKey(book);
+        Assert.AreEqual(TestState.Queued, byKey[A.Key].State);
+        Assert.AreEqual(RunKind.Auto, byKey[A.Key].RunKind);
+        Assert.AreEqual(TestState.Passed, byKey[X.Key].State);
+        Assert.IsTrue(run.IsSelected(A));
+        Assert.IsFalse(run.IsSelected(X));
+    }
+
+    [TestMethod]
+    public void Marking_stale_with_a_selection_skips_unselected_classes()
+    {
+        var book = With(U(A, TestState.Passed), U(X, TestState.Passed));
+
+        var stale = book.MarkStale(new HashSet<string> { P }, new Dictionary<string, IReadOnlySet<string>> { [P] = new HashSet<string> { "T" } });
+
+        CollectionAssert.AreEqual(new[] { A.Key }, stale.Select(r => r.Id.Key).ToArray());
+        Assert.AreEqual(TestState.Passed, ByKey(book)[X.Key].State);
+    }
+
     [TestMethod]
     public void Restored_results_are_stale_with_their_last_outcome_but_excluded_or_manual_ones_start_blank()
     {

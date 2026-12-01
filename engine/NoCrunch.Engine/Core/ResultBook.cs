@@ -38,12 +38,17 @@ internal sealed class ResultBook
     }
 
     /// <summary>Marks the results of these projects stale (their code changed). Returns the ones that changed.</summary>
-    public IReadOnlyList<TestResultUpdate> MarkStale(IReadOnlySet<string> projects)
+    public IReadOnlyList<TestResultUpdate> MarkStale(IReadOnlySet<string> projects) =>
+        MarkStale(projects, new Dictionary<string, IReadOnlySet<string>>());
+
+    /// <summary>As above, but for a project in <paramref name="selected"/> only the tests of those classes go stale.</summary>
+    public IReadOnlyList<TestResultUpdate> MarkStale(IReadOnlySet<string> projects, IReadOnlyDictionary<string, IReadOnlySet<string>> selected)
     {
         lock (_lock)
         {
             var stale = _results.Values
-                .Where(r => projects.Contains(r.Id.Project) && r.State is not (TestState.Excluded or TestState.Stale))
+                .Where(r => projects.Contains(r.Id.Project) && r.State is not (TestState.Excluded or TestState.Stale)
+                            && (!selected.TryGetValue(r.Id.Project, out var classes) || classes.Contains(ClassOf(r.Id))))
                 .Select(r => CarryForward(r with { State = TestState.Stale }, r)).ToList();
             foreach (var r in stale) _results[r.Id.Key] = r;
             return stale;
@@ -70,8 +75,13 @@ internal sealed class ResultBook
     /// <param name="runKeys">Tests to run even if excluded: manual runs plus re-included tests.</param>
     /// <param name="manualKeys">The subset the user asked to run; their results are tagged <see cref="RunKind.Manual"/>.</param>
     /// <param name="manualOnly">The project runs only for the tests asked for; its other results are left as they are.</param>
-    public ProjectRun StartRun(string project, IReadOnlySet<string> runKeys, IReadOnlySet<string> manualKeys, bool manualOnly) =>
-        new(this, project, runKeys, manualKeys, manualOnly);
+    /// <param name="selectedClasses">The project runs only these test classes (plus any asked for); the other results are left as they are.</param>
+    public ProjectRun StartRun(string project, IReadOnlySet<string> runKeys, IReadOnlySet<string> manualKeys, bool manualOnly,
+        IReadOnlySet<string>? selectedClasses = null) =>
+        new(this, project, runKeys, manualKeys, manualOnly, selectedClasses);
+
+    /// <summary>The name coverage uses for a test's class.</summary>
+    internal static string ClassOf(TestId id) => string.IsNullOrEmpty(id.Type) ? "(no class)" : id.Type;
 
     /// <summary>
     /// The results of one test project's run. Its first report is the full discovered list (<see cref="Discovered"/>),
@@ -84,6 +94,7 @@ internal sealed class ResultBook
         private readonly IReadOnlySet<string> _runKeys;
         private readonly IReadOnlySet<string> _manualKeys;
         private readonly bool _manualOnly;
+        private readonly IReadOnlySet<string>? _selected;
         private readonly HashSet<string> _runUids;
         private readonly HashSet<string> _manualUids;
         // Theories whose data rows can't be listed up front (e.g. xUnit with non-serialisable data) are discovered once,
@@ -91,9 +102,11 @@ internal sealed class ResultBook
         private readonly Dictionary<string, string> _theories = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<TestResultUpdate>> _rowsSeen = new(StringComparer.Ordinal);
 
-        internal ProjectRun(ResultBook book, string project, IReadOnlySet<string> runKeys, IReadOnlySet<string> manualKeys, bool manualOnly)
+        internal ProjectRun(ResultBook book, string project, IReadOnlySet<string> runKeys, IReadOnlySet<string> manualKeys, bool manualOnly,
+            IReadOnlySet<string>? selectedClasses)
         {
             _book = book;
+            _selected = selectedClasses;
             _project = project;
             _runKeys = runKeys;
             _manualKeys = manualKeys;
@@ -108,6 +121,12 @@ internal sealed class ResultBook
 
         /// <summary>Whether the test was asked for (by hand, or re-included), so runs even if excluded.</summary>
         public bool IsRequested(TestId id) => _runKeys.Contains(id.Key) || _runUids.Contains(id.Uid);
+
+        /// <summary>Whether the test is in a selected class of a selective run.</summary>
+        public bool IsSelected(TestId id) => _selected?.Contains(ClassOf(id)) == true;
+
+        /// <summary>The run covers only some tests, so the others keep their results.</summary>
+        private bool Partial => _manualOnly || _selected is not null;
 
         private TestResultUpdate Tag(TestResultUpdate r) =>
             r with { RunKind = _manualKeys.Contains(r.Id.Key) || _manualUids.Contains(r.Id.Uid) ? RunKind.Manual : RunKind.Auto };
@@ -124,7 +143,7 @@ internal sealed class ResultBook
             lock (_book._lock)
             {
                 var previous = results.Values.Where(r => r.Id.Project == _project).ToDictionary(r => r.Id.Key, StringComparer.Ordinal);
-                if (!_manualOnly)
+                if (!Partial)
                     foreach (var key in previous.Keys) results.Remove(key);
                 foreach (var r in batch) _theories.TryAdd(r.Id.Uid, r.Id.Key);
                 // Rows from earlier runs follow their theory (queued, excluded...) until the run reports them again.
@@ -139,8 +158,8 @@ internal sealed class ResultBook
                 foreach (var r in batch.Concat(rows.ToList()))
                 {
                     var hasPrevious = previous.TryGetValue(r.Id.Key, out var prev);
-                    // A manual-only run reports untouched tests as Excluded; keep their previous result instead.
-                    if (_manualOnly && !IsRequested(r.Id) && hasPrevious) continue;
+                    // A partial run reports untouched tests as Excluded; keep their previous result instead.
+                    if (Partial && !IsRequested(r.Id) && !IsSelected(r.Id) && hasPrevious) continue;
                     // An automatic run skips excluded tests; keep the result of an earlier manual run of them.
                     var keep = r.State == TestState.Excluded && hasPrevious && prev!.RunKind == RunKind.Manual
                                && prev.State != TestState.Excluded;
@@ -149,7 +168,7 @@ internal sealed class ResultBook
                     discovered.Add(current);
                 }
             }
-            return _manualOnly ? discovered.Where(r => IsRequested(r.Id)).ToList() : discovered;
+            return Partial ? discovered.Where(r => IsRequested(r.Id) || IsSelected(r.Id)).ToList() : discovered;
         }
 
         /// <summary>Takes a later report of state changes. Returns them as now shown, with any theory they set running.</summary>

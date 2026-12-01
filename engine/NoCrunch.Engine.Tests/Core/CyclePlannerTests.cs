@@ -27,10 +27,62 @@ public class CyclePlannerTests
         new(Set(projects ?? []), Set(files ?? []), all, Set(manualKeys ?? []), Set(rerunKeys ?? []));
 
     private static CyclePlan Plan(ProjectGraph graph, CycleRequest request, ExclusionSet? exclusions = null,
-        string[]? unhealthy = null, string[]? built = null, string[]? failing = null) =>
+        string[]? unhealthy = null, string[]? built = null, string[]? failing = null,
+        Func<string, IReadOnlySet<string>?>? select = null) =>
         CyclePlanner.Plan(request, graph, exclusions ?? ExclusionSet.Empty, Set(unhealthy ?? []),
             // By default everything has been built this session, so only what the request touches is built.
-            built is null ? graph.Projects.Select(p => p.RepoRelativePath).ToHashSet() : Set(built), Set(failing ?? []));
+            built is null ? graph.Projects.Select(p => p.RepoRelativePath).ToHashSet() : Set(built), Set(failing ?? []), select);
+
+    private static IReadOnlySet<string>? OnlyCalcTests(string testProject) => testProject == CoreTests ? Set("CalcTests") : null;
+
+    [TestMethod]
+    public async Task Selection_function_result_lands_in_plan_Selected()
+    {
+        var plan = Plan(await Graph(), Request(files: ["src/Core/Calc.cs"]), select: OnlyCalcTests);
+
+        CollectionAssert.AreEquivalent(new[] { CoreTests }, plan.Selected.Keys.ToArray());
+        CollectionAssert.AreEquivalent(new[] { "CalcTests" }, plan.Selected[CoreTests].ToArray());
+    }
+
+    [TestMethod]
+    public async Task Null_from_the_selection_function_means_the_whole_project()
+    {
+        var plan = Plan(await Graph(), Request(files: ["src/Core/Calc.cs"]), select: _ => null);
+
+        Assert.AreEqual(0, plan.Selected.Count);
+    }
+
+    [TestMethod]
+    public async Task A_run_all_request_ignores_selection()
+    {
+        var plan = Plan(await Graph(), Request(files: ["src/Core/Calc.cs"], all: true), select: OnlyCalcTests);
+
+        Assert.AreEqual(0, plan.Selected.Count);
+    }
+
+    [TestMethod]
+    public async Task A_project_whose_build_failed_ignores_selection()
+    {
+        var plan = Plan(await Graph(), Request(files: ["src/Core/Calc.cs"]), unhealthy: [CoreTests], select: OnlyCalcTests);
+
+        Assert.AreEqual(0, plan.Selected.Count);
+    }
+
+    [TestMethod]
+    public async Task A_project_with_a_failed_reference_ignores_selection()
+    {
+        var plan = Plan(await Graph(), Request(files: ["src/Core/Calc.cs"]), unhealthy: [Core], select: OnlyCalcTests);
+
+        Assert.AreEqual(0, plan.Selected.Count);
+    }
+
+    [TestMethod]
+    public async Task Leftover_projects_from_an_interrupted_cycle_ignore_selection()
+    {
+        var plan = Plan(await Graph(), Request(projects: [CoreTests], files: ["src/Core/Calc.cs"]), select: OnlyCalcTests);
+
+        Assert.AreEqual(0, plan.Selected.Count);
+    }
 
     [TestMethod]
     public async Task Changed_files_and_requested_projects_are_built_with_their_dependents()
