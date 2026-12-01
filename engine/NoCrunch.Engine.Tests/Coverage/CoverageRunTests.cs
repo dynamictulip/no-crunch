@@ -53,6 +53,28 @@ public class CoverageRunTests
 
     private static readonly RunAlone Unused = (_, _) => throw new InvalidOperationException("no rerun expected");
 
+    private static string NamedReport(params (string name, string file, int[] hit, int[] executable)[] classes) =>
+        "<coverage><sources/><packages><package><classes>" + string.Concat(classes.Select(c =>
+            $"<class name=\"{c.name}\" filename=\"{c.file}\"><lines>{string.Concat(c.executable.Select(l => $"<line number=\"{l}\" hits=\"{(c.hit.Contains(l) ? 1 : 0)}\"/>"))}</lines></class>")) +
+        "</classes></package></packages></coverage>";
+
+    [TestMethod]
+    public async Task Pass_records_hit_production_classes_and_every_class_range()
+    {
+        var env = new Env();
+        var a = env.MirrorFile("src/Prod/A.cs");
+        var b = env.MirrorFile("src/Prod/B.cs");
+        var run = env.Run(new FakeSession(NamedReport(("Ns.A", a, [3, 5], [3, 5, 12]), ("Ns.B", b, [], [1, 2]))));
+
+        await run.ClassFinishedAsync("Ns.C", [Result("M", TestState.Passed)], CancellationToken.None);
+        await run.FinishedAsync(Unused, CancellationToken.None);
+
+        var pass = run.Pass!;
+        CollectionAssert.AreEquivalent(new[] { "Ns.A" }, pass.Classes.Single().ProductionClasses!.ToArray());
+        CollectionAssert.AreEqual(new[] { new ClassRange("Ns.A", 3, 12) }, pass.ClassRanges!["src/Prod/A.cs"].ToArray());
+        CollectionAssert.AreEqual(new[] { new ClassRange("Ns.B", 1, 2) }, pass.ClassRanges["src/Prod/B.cs"].ToArray());
+    }
+
     [TestMethod]
     public async Task ClassFinished_records_a_ClassCoverage_with_repo_relative_paths()
     {

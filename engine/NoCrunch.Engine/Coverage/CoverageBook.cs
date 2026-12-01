@@ -1,7 +1,13 @@
 namespace NoCrunch.Engine.Coverage;
 
-/// <summary>What one test class hit: per repo-relative source file, the lines it ran (files it did not touch are left out).</summary>
-public sealed record ClassCoverage(string TestClass, IReadOnlyDictionary<string, IReadOnlySet<int>> Files);
+/// <summary>
+/// What one test class hit: per repo-relative source file, the lines it ran (files it did not touch are left out).
+/// <paramref name="ProductionClasses"/> are the production classes (nested ones rolled up) with at least one line hit; null when not recorded.
+/// </summary>
+public sealed record ClassCoverage(string TestClass, IReadOnlyDictionary<string, IReadOnlySet<int>> Files, IReadOnlySet<string>? ProductionClasses = null);
+
+/// <summary>A production class's extent in one file: its lowest and highest executable line.</summary>
+public sealed record ClassRange(string Class, int FirstLine, int LastLine);
 
 /// <summary>
 /// One complete coverage pass over one test project.
@@ -11,6 +17,8 @@ public sealed record ClassCoverage(string TestClass, IReadOnlyDictionary<string,
 /// <param name="UnrefinedFailingClasses">Classes with a failing test whose alone-rerun did not give usable data.</param>
 /// <param name="FileHashes">Repo-relative file to <see cref="ContentHash"/> of the file the pass was collected against.</param>
 /// <param name="Assemblies">Repo-relative paths of the production projects that were instrumented.</param>
+/// <param name="ClassRanges">Repo-relative file to the production classes in it, with their line ranges; null when the pass has no class data.</param>
+/// <param name="PartialFiles">Files whose line hits come only from the test classes of a partial pass, so "not covered" cannot be told.</param>
 public sealed record TestProjectPass(
     string TestProject,
     IReadOnlyList<ClassCoverage> Classes,
@@ -19,7 +27,9 @@ public sealed record TestProjectPass(
     IReadOnlySet<string> UnrefinedFailingClasses,
     IReadOnlyDictionary<string, string> FileHashes,
     IReadOnlySet<string> Assemblies,
-    bool Stale = false);
+    bool Stale = false,
+    IReadOnlyDictionary<string, IReadOnlyList<ClassRange>>? ClassRanges = null,
+    IReadOnlySet<string>? PartialFiles = null);
 
 /// <summary>A file's line states (1-based, sorted). <see cref="Path"/> is repo-relative inside the book.</summary>
 public sealed record FileMarkup(string Path, string Hash, bool Stale,

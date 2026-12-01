@@ -15,6 +15,8 @@ internal sealed class CoverageRun : ICoverageRun
     private readonly List<ClassCoverage> _classes = [];
     /// <summary>Executable lines per repo-relative file, kept once however many classes report them.</summary>
     private readonly Dictionary<string, HashSet<int>> _executable = new(StringComparer.Ordinal);
+    /// <summary>Per repo-relative file, each production class's lowest and highest executable line.</summary>
+    private readonly Dictionary<string, Dictionary<string, (int First, int Last)>> _ranges = new(StringComparer.Ordinal);
     private readonly List<(string TestClass, TestResultUpdate Test)> _failing = [];
     private bool _failed;
 
@@ -41,15 +43,22 @@ internal sealed class CoverageRun : ICoverageRun
         if (_failed) return;
         try
         {
-            var files = await SnapshotAsync(ct);
+            var classes = await SnapshotClassesAsync(ct);
             var hits = new Dictionary<string, IReadOnlySet<int>>(StringComparer.Ordinal);
-            foreach (var (file, lines) in files)
+            foreach (var (file, lines) in ByFile(classes))
             {
                 if (!_executable.TryGetValue(file, out var executable)) _executable[file] = executable = [];
                 executable.UnionWith(lines.Executable);
                 if (lines.Hit.Count > 0) hits[file] = lines.Hit;
             }
-            _classes.Add(new ClassCoverage(testClass, hits));
+            foreach (var c in classes.Where(c => c.Executable.Count > 0))
+            {
+                if (!_ranges.TryGetValue(c.File, out var inFile)) _ranges[c.File] = inFile = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
+                var (first, last) = (c.Executable.Min(), c.Executable.Max());
+                inFile[c.Class] = inFile.TryGetValue(c.Class, out var seen) ? (Math.Min(seen.First, first), Math.Max(seen.Last, last)) : (first, last);
+            }
+            var produced = classes.Where(c => c.Hit.Count > 0).Select(c => c.Class).ToHashSet(StringComparer.Ordinal);
+            _classes.Add(new ClassCoverage(testClass, hits, produced));
             // Rows of a theory share its UID, and rerunning the UID runs every row: once is enough.
             foreach (var r in results.Where(r => r.State == TestState.Failed && !_failing.Any(f => f.Test.Id.Uid == r.Id.Uid))) _failing.Add((testClass, r));
         }
@@ -105,7 +114,10 @@ internal sealed class CoverageRun : ICoverageRun
             _executable.ToDictionary(kv => kv.Key, kv => (IReadOnlySet<int>)kv.Value, StringComparer.Ordinal),
             failingHit.ToDictionary(kv => kv.Key, kv => (IReadOnlySet<int>)kv.Value, StringComparer.Ordinal),
             unrefined, HashesOf(_executable.Keys),
-            _instrumented.ToHashSet(StringComparer.Ordinal));
+            _instrumented.ToHashSet(StringComparer.Ordinal),
+            ClassRanges: _ranges.ToDictionary(f => f.Key,
+                f => (IReadOnlyList<ClassRange>)f.Value.Select(c => new ClassRange(c.Key, c.Value.First, c.Value.Last))
+                    .OrderBy(r => r.FirstLine).ThenBy(r => r.Class, StringComparer.Ordinal).ToList(), StringComparer.Ordinal));
     }
 
     public async ValueTask DisposeAsync()
@@ -126,14 +138,20 @@ internal sealed class CoverageRun : ICoverageRun
         await _log("warning", ex is OperationCanceledException ? message + " (cancelled or timed out)" : message);
     }
 
-    private async Task<Dictionary<string, LineSet>> SnapshotAsync(CancellationToken ct)
+    private async Task<Dictionary<string, LineSet>> SnapshotAsync(CancellationToken ct) => ByFile(await SnapshotClassesAsync(ct));
+
+    /// <summary>The snapshot's classes with repo-relative files; classes outside the repo's sources are left out.</summary>
+    private async Task<List<ClassLines>> SnapshotClassesAsync(CancellationToken ct)
     {
-        var report = CoberturaParser.Parse(await _session.SnapshotCoberturaAsync(ct));
-        var files = new Dictionary<string, LineSet>(StringComparer.Ordinal);
-        foreach (var (path, lines) in report)
-            if (ToRepoRelative(path) is { } rel) files[rel] = lines;
-        return files;
+        var classes = new List<ClassLines>();
+        foreach (var c in CoberturaParser.ParseClasses(await _session.SnapshotCoberturaAsync(ct)))
+            if (ToRepoRelative(c.File) is { } rel) classes.Add(c with { File = rel });
+        return classes;
     }
+
+    private static Dictionary<string, LineSet> ByFile(IEnumerable<ClassLines> classes) =>
+        classes.GroupBy(c => c.File, StringComparer.Ordinal).ToDictionary(g => g.Key,
+            g => new LineSet(g.SelectMany(c => c.Executable).ToHashSet(), g.SelectMany(c => c.Hit).ToHashSet()), StringComparer.Ordinal);
 
     /// <summary>The repo-relative path of a file named by the report (a mirror path), or null if it is not a repo source file.</summary>
     private string? ToRepoRelative(string path)

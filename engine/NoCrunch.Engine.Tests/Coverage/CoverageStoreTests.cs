@@ -40,6 +40,39 @@ public class CoverageStoreTests
     }
 
     [TestMethod]
+    public void Round_trips_class_data()
+    {
+        var path = NewPath();
+        var pass = Sample() with
+        {
+            Classes = [new ClassCoverage("Ns.C", new Dictionary<string, IReadOnlySet<int>>(), new HashSet<string> { "Ns.A" })],
+            ClassRanges = new Dictionary<string, IReadOnlyList<ClassRange>> { ["src/A.cs"] = [new ClassRange("Ns.A", 3, 12)] },
+            PartialFiles = new HashSet<string> { "src/A.cs" },
+        };
+        new CoverageStore(path).Save([pass]);
+
+        var loaded = new CoverageStore(path).Load().Single();
+
+        CollectionAssert.AreEquivalent(new[] { "Ns.A" }, loaded.Classes.Single().ProductionClasses!.ToArray());
+        CollectionAssert.AreEqual(new[] { new ClassRange("Ns.A", 3, 12) }, loaded.ClassRanges!["src/A.cs"].ToArray());
+        CollectionAssert.AreEquivalent(new[] { "src/A.cs" }, loaded.PartialFiles!.ToArray());
+    }
+
+    [TestMethod]
+    public void A_file_saved_without_class_data_loads_with_null_class_data()
+    {
+        var path = NewPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "[{\"TestProject\":\"t.csproj\",\"Classes\":[{\"TestClass\":\"Ns.C\",\"Files\":{}}],\"Executable\":{},\"FailingHit\":{},\"UnrefinedFailingClasses\":[],\"FileHashes\":{},\"Assemblies\":[],\"Stale\":false}]");
+
+        var loaded = new CoverageStore(path).Load().Single();
+
+        Assert.IsNull(loaded.ClassRanges);
+        Assert.IsNull(loaded.PartialFiles);
+        Assert.IsNull(loaded.Classes.Single().ProductionClasses);
+    }
+
+    [TestMethod]
     public void Missing_file_loads_empty() => Assert.AreEqual(0, new CoverageStore(NewPath()).Load().Count);
 
     [TestMethod]
