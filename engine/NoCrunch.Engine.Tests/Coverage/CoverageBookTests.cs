@@ -24,6 +24,78 @@ public class CoverageBookTests
     private static IReadOnlyList<FileMarkup> Markup(CoverageBook book, params string[] coveringTestProjects) =>
         book.Markup(_ => new HashSet<string> { Prod }, _ => coveringTestProjects.Length == 0 ? new HashSet<string> { "tests/T1.csproj" } : coveringTestProjects.ToHashSet());
 
+    private static CoverageBook BookWith(TestProjectPass pass)
+    {
+        var book = new CoverageBook();
+        book.Replace(pass);
+        return book;
+    }
+
+    private static readonly IReadOnlySet<string> RerunA = new HashSet<string> { "A" };
+
+    [TestMethod]
+    public void Merge_replaces_only_rerun_classes()
+    {
+        var book = BookWith(Pass(classes: [Class("A", [1, 2, 3, 4], [1, 2]), Class("B", [3], [3])]));
+
+        book.Merge(Pass(classes: Class("A", [1, 2, 3, 4], [2])), RerunA);
+
+        var m = Markup(book).Single();
+        CollectionAssert.AreEqual(new[] { 2, 3 }, m.Passing.ToArray());
+        CollectionAssert.AreEqual(new[] { 1, 4 }, m.NotCovered.ToArray());
+    }
+
+    [TestMethod]
+    public void Merge_drops_a_rerun_class_that_produced_no_results()
+    {
+        var book = BookWith(Pass(classes: [Class("A", [1, 2, 4], [1]), Class("Gone", [4], [4])]));
+
+        book.Merge(Pass(classes: Class("A", [1, 2, 4], [1])), new HashSet<string> { "A", "Gone" });
+
+        CollectionAssert.AreEqual(new[] { 1 }, Markup(book).Single().Passing.ToArray());
+        Assert.IsFalse(book.PassFor("tests/T1.csproj")!.Classes.Any(c => c.TestClass == "Gone"));
+    }
+
+    [TestMethod]
+    public void Merge_without_an_existing_pass_is_ignored()
+    {
+        var book = new CoverageBook();
+
+        book.Merge(Pass(classes: Class("A", [1], [1])), RerunA);
+
+        Assert.IsNull(book.PassFor("tests/T1.csproj"));
+    }
+
+    [TestMethod]
+    public void Merge_clears_stale()
+    {
+        var book = BookWith(Pass(classes: Class("A", [1], [1])));
+        book.MarkStale(new HashSet<string> { "tests/T1.csproj" });
+
+        book.Merge(Pass(classes: Class("A", [1], [1])), RerunA);
+
+        Assert.IsFalse(book.PassFor("tests/T1.csproj")!.Stale);
+    }
+
+    [TestMethod]
+    public void Merge_marks_a_changed_file_partial_and_shows_no_not_covered_lines_for_it()
+    {
+        var book = BookWith(Pass(classes: [Class("A", [1, 2, 3, 4], [1]), Class("B", [3], [3])]));
+        var partial = Pass(classes: Class("A", [1, 2, 3, 4], [2])) with
+        {
+            FileHashes = new Dictionary<string, string> { [File1] = "h2" },
+        };
+
+        book.Merge(partial, RerunA);
+
+        var merged = book.PassFor("tests/T1.csproj")!;
+        CollectionAssert.AreEquivalent(new[] { File1 }, merged.PartialFiles!.ToArray());
+        Assert.AreEqual("h2", merged.FileHashes[File1]);
+        var m = Markup(book).Single();
+        CollectionAssert.AreEqual(new[] { 2 }, m.Passing.ToArray());
+        CollectionAssert.AreEqual(Array.Empty<int>(), m.NotCovered.ToArray());
+    }
+
     [TestMethod]
     public void Line_hit_by_passing_class_is_passing()
     {

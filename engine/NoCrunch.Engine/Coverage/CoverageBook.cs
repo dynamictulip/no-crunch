@@ -51,6 +51,59 @@ public sealed class CoverageBook
         lock (_lock) _passes[pass.TestProject] = pass;
     }
 
+    public TestProjectPass? PassFor(string testProject)
+    {
+        lock (_lock) return _passes.GetValueOrDefault(testProject);
+    }
+
+    /// <summary>
+    /// Folds a pass over only some test classes into the project's existing pass: the rerun classes' entries are
+    /// replaced (those that produced nothing are dropped), the files the partial pass covers take its executable lines,
+    /// hashes and class ranges, and the result is no longer stale. Without an existing pass nothing happens.
+    /// Where a file's text changed, the other classes' line hits on it are in old line numbers: they are dropped and
+    /// the file becomes partial, so it shows hits but never "not covered".
+    /// </summary>
+    public void Merge(TestProjectPass partial, IReadOnlySet<string> rerunClasses)
+    {
+        lock (_lock)
+        {
+            if (!_passes.TryGetValue(partial.TestProject, out var existing)) return;
+            var changed = partial.FileHashes
+                .Where(f => !existing.FileHashes.TryGetValue(f.Key, out var old) || old != f.Value)
+                .Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+
+            var classes = existing.Classes.Where(c => !rerunClasses.Contains(c.TestClass))
+                .Select(c => c with { Files = c.Files.Where(f => !changed.Contains(f.Key)).ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal) })
+                .Concat(partial.Classes).ToList();
+
+            var failingHit = existing.FailingHit.Where(f => !partial.Executable.ContainsKey(f.Key))
+                .Concat(partial.FailingHit).ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
+            var unrefined = existing.UnrefinedFailingClasses.Where(c => !rerunClasses.Contains(c))
+                .Concat(partial.UnrefinedFailingClasses).ToHashSet(StringComparer.Ordinal);
+            var partialFiles = (existing.PartialFiles ?? new HashSet<string>()).Concat(changed).ToHashSet(StringComparer.Ordinal);
+
+            _passes[partial.TestProject] = existing with
+            {
+                Classes = classes,
+                Executable = Overlay(existing.Executable, partial.Executable),
+                FailingHit = failingHit,
+                UnrefinedFailingClasses = unrefined,
+                FileHashes = Overlay(existing.FileHashes, partial.FileHashes),
+                Assemblies = existing.Assemblies.Concat(partial.Assemblies).ToHashSet(StringComparer.Ordinal),
+                Stale = false,
+                ClassRanges = partial.ClassRanges is null ? existing.ClassRanges : Overlay(existing.ClassRanges ?? new Dictionary<string, IReadOnlyList<ClassRange>>(), partial.ClassRanges),
+                PartialFiles = partialFiles,
+            };
+        }
+    }
+
+    private static Dictionary<string, T> Overlay<T>(IReadOnlyDictionary<string, T> baseline, IReadOnlyDictionary<string, T> over)
+    {
+        var result = new Dictionary<string, T>(baseline, StringComparer.Ordinal);
+        foreach (var (key, value) in over) result[key] = value;
+        return result;
+    }
+
     /// <summary>Marks the passes of the given test projects stale. True if any pass changed.</summary>
     public bool MarkStale(IReadOnlySet<string> staleTestProjects)
     {
@@ -126,7 +179,8 @@ public sealed class CoverageBook
         }
 
         var passing = hit.Where(l => !failing.Contains(l) && !unrefinedHit.Contains(l));
-        var notCovered = NotCoveredAllowed(file, passes, ownersOf, testProjectsCovering)
+        var partialFile = contributing.Any(p => p.PartialFiles?.Contains(file) == true);
+        var notCovered = !partialFile && NotCoveredAllowed(file, passes, ownersOf, testProjectsCovering)
             ? executable.Where(l => !hit.Contains(l) && !failing.Contains(l))
             : [];
         var markup = new FileMarkup(file, hash, disagree || contributing.Any(p => p.Stale),
