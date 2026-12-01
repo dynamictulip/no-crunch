@@ -46,6 +46,27 @@ public class ResultBookTests
     }
 
     [TestMethod]
+    public void A_selective_run_also_runs_tests_it_has_not_seen()
+    {
+        var book = With(U(A, TestState.Passed));
+        var run = book.StartRun(P, new HashSet<string>(), new HashSet<string>(), manualOnly: false, selectedClasses: new HashSet<string> { "Z" });
+
+        Assert.IsTrue(run.IsSelected(new TestId(P, "U", "Brand", "Brand")));
+        Assert.IsFalse(run.IsSelected(A), "known test in an unselected class");
+    }
+
+    [TestMethod]
+    public void Failing_classes_and_classes_declared_in_a_file_are_answered_from_the_results()
+    {
+        var book = With(U(A, TestState.Failed) with { FilePath = "/r/a.cs" }, U(X, TestState.Passed) with { FilePath = "/r/x.cs" });
+
+        CollectionAssert.AreEquivalent(new[] { "T" }, book.FailingClasses(P).ToArray());
+        Assert.AreEqual(0, book.FailingClasses("tests/Other/Other.csproj").Count);
+        CollectionAssert.AreEquivalent(new[] { "U" }, book.TestClassesDeclaredIn(P, "/r/x.cs").ToArray());
+        Assert.AreEqual(0, book.TestClassesDeclaredIn(P, "/r/none.cs").Count);
+    }
+
+    [TestMethod]
     public void Marking_stale_with_a_selection_skips_unselected_classes()
     {
         var book = With(U(A, TestState.Passed), U(X, TestState.Passed));

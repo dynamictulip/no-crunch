@@ -25,9 +25,14 @@ public class EngineCoreTests
         public ConcurrentQueue<string> Calls { get; } = new();
         public Func<IReadOnlyCollection<string>, IReadOnlyCollection<string>> OnSync { get; set; } = paths => paths.ToList();
         public IReadOnlyCollection<string> ReconcileResult { get; set; } = [];
+        /// <summary>The text the mirror had before a sync of this C# file; recorded like the real mirror does, first one wins.</summary>
+        public Func<string, string?> PreviousOf { get; set; } = _ => null;
         /// <summary>Runs after changes are applied (and reported to the progress sink) but before Sync returns.</summary>
         public Func<CancellationToken, Task> SyncGate { get; set; } = _ => Task.CompletedTask;
         private readonly HashSet<string> _alreadyInMirror = [];
+
+        /// <summary>Makes the next sync of any path report it again, as if its content had changed since.</summary>
+        public void ForgetMirror() { lock (_alreadyInMirror) _alreadyInMirror.Clear(); }
 
         public Func<string, bool> TracksPath { get; set; } = _ => true;
         public bool Tracks(string repoPath) => TracksPath(repoPath);
@@ -41,6 +46,8 @@ public class EngineCoreTests
             // Like the real mirror: a file already copied with the same content is not reported again.
             var changed = OnSync(paths).Where(p => { lock (_alreadyInMirror) return _alreadyInMirror.Add(p); }).ToList();
             foreach (var c in changed) progress?.Add(c);
+            foreach (var c in changed.Where(c => c.EndsWith(".cs", StringComparison.Ordinal)))
+                if (previousText is not null && !previousText.ContainsKey(c)) previousText[c] = PreviousOf(c);
             await SyncGate(ct);
             return changed;
         }
@@ -100,6 +107,10 @@ public class EngineCoreTests
             [Other] = [("O", TestState.Passed)],
         };
         public ConcurrentBag<string> Executed { get; } = [];
+        /// <summary>Test class per method name; "T" when absent.</summary>
+        public Dictionary<string, string> Classes { get; } = new();
+        /// <summary>Repo path of the file declaring a method's test, as the runner reports it.</summary>
+        public Dictionary<string, string> FilePaths { get; } = new();
         public string? FailureMessage { get; set; }
         /// <summary>
         /// Theories whose data can't be listed up front (xUnit with non-serialisable data): discovery reports the method once,
@@ -115,8 +126,9 @@ public class EngineCoreTests
             Func<IReadOnlyList<TestResultUpdate>, Task> onUpdates, CancellationToken ct, NoCrunch.Engine.Coverage.ICoverageRun? coverage = null)
         {
             Runs.Enqueue(project.RepoRelativePath);
-            var ids = Tests[project.RepoRelativePath].Select(t => (id: new TestId(project.RepoRelativePath, "T", t.method, t.method), t.state)).ToList();
-            await onUpdates(ids.Select(t => U(t.id, shouldRun(t.id) ? TestState.Queued : TestState.Excluded)).ToList());
+            var ids = Tests[project.RepoRelativePath].Select(t => (id: new TestId(project.RepoRelativePath, Classes.GetValueOrDefault(t.method, "T"), t.method, t.method), t.state)).ToList();
+            TestResultUpdate WithPath(TestResultUpdate u) => FilePaths.TryGetValue(u.Id.Method!, out var f) ? u with { FilePath = f } : u;
+            await onUpdates(ids.Select(t => WithPath(U(t.id, shouldRun(t.id) ? TestState.Queued : TestState.Excluded))).ToList());
             try { await RunGate(project.RepoRelativePath, ct); }
             catch (OperationCanceledException) { return new ProjectRunOutcome(project.RepoRelativePath, ProjectRunStatus.Cancelled, null); }
             if (CrashWhileRunning is { } crashing && ids.FirstOrDefault(t => t.id.Method == crashing) is { id: not null } victim)
@@ -130,7 +142,7 @@ public class EngineCoreTests
             if (ran.Count > 0)
                 await onUpdates(ran.SelectMany(t => Rows.TryGetValue(t.id.Method!, out var rows)
                     ? rows.Select(r => U(t.id with { Variant = r.variant }, r.state) with { DurationMs = 10 })
-                    : [U(t.id, t.state) with { Message = t.state == TestState.Failed ? FailureMessage : null }]).ToList());
+                    : [WithPath(U(t.id, t.state) with { Message = t.state == TestState.Failed ? FailureMessage : null })]).ToList());
             return new ProjectRunOutcome(project.RepoRelativePath, ProjectRunStatus.Completed, null);
         }
     }
@@ -179,7 +191,7 @@ public class EngineCoreTests
 
     private static TestResultUpdate U(TestId id, TestState s) => new(id, id.Method ?? id.Uid, s, null, null, null, null, null);
 
-    private sealed record Harness(EngineCore Core, FakeWorkspace Ws, FakeBuild Build, FakeTests Tests, Recorder Events, string Root, ResultStore Store, GraphGate Graph);
+    private sealed record Harness(EngineCore Core, FakeWorkspace Ws, FakeBuild Build, FakeTests Tests, Recorder Events, string Root, ResultStore Store, GraphGate Graph, PathMap Map);
 
     private sealed class GraphGate
     {
@@ -187,7 +199,8 @@ public class EngineCoreTests
     }
 
     private static async Task<Harness> CreateAsync(Action<FakeBuild>? configureBuild = null, ResultStore? store = null, bool start = true,
-        ICoverageRunFactory? coverage = null, CoverageStore? coverageStore = null, ProjectInfo[]? extraProjects = null)
+        ICoverageRunFactory? coverage = null, CoverageStore? coverageStore = null, ProjectInfo[]? extraProjects = null,
+        Action<FakeTests, PathMap>? configureTests = null)
     {
         var root = TempDir.Create();
         File.WriteAllText(Path.Combine(root, "S.slnx"), "");
@@ -205,17 +218,19 @@ public class EngineCoreTests
         var build = new FakeBuild();
         configureBuild?.Invoke(build);
         var tests = new FakeTests();
+        var map = new PathMap(layout.RepoRoot, layout.MirrorRoot);
+        configureTests?.Invoke(tests, map);
         var events = new Recorder();
         store ??= new ResultStore(Path.Combine(layout.StateDir, "results.json"));
         var gate = new GraphGate();
         var core = new EngineCore(ws, async ct => { await gate.Gate(ct); return await ProjectGraph.LoadAsync(layout, query, ct); }, build, tests, store, events,
-            new PathMap(layout.RepoRoot, layout.MirrorRoot), layout.SolutionPath, coverage, coverageStore)
+            map, layout.SolutionPath, coverage, coverageStore)
         {
             Debounce = TimeSpan.FromMilliseconds(80),
             MaxParallelTestProjects = 2,
             RetryDelay = TimeSpan.FromMilliseconds(200),
         };
-        var h = new Harness(core, ws, build, tests, events, root, store, gate);
+        var h = new Harness(core, ws, build, tests, events, root, store, gate, map);
         if (start)
         {
             await core.StartAsync(CancellationToken.None);
@@ -1081,5 +1096,196 @@ public class EngineCoreTests
         var file = h.Events.CoverageUpdates.Last().Single();
         Assert.AreEqual(0, file.NotCovered.Count, "More.Tests covers Core but has no pass, so line 3 is unknown, not uncovered");
         CollectionAssert.AreEqual(new[] { 1, 2 }, file.Passing.ToArray());
+    }
+
+    // ---- selective reruns ----------------------------------------------------------------------------------
+
+    private static string Original() => string.Join("\n", Enumerable.Range(1, 25).Select(i => $"l{i}")) + "\n";
+
+    private static string Changed(string text, int line)
+    {
+        var lines = text.Split('\n');
+        lines[line - 1] = "changed" + line;
+        return string.Join("\n", lines);
+    }
+
+    private static string Key(string cls, string method) => $"{CoreTests}|{cls}|{method}";
+
+    /// <summary>Test classes TA and TC hit production class Ns.X (lines 3-10 of Calc.cs); TB, TC and TD hit Ns.Y (lines 12-20); TE hits only Ns.Z, which nothing here edits.</summary>
+    private static TestProjectPass SelPass(string text, params string[] only)
+    {
+        var all = new Dictionary<string, string[]> { ["TA"] = ["Ns.X"], ["TB"] = ["Ns.Y"], ["TC"] = ["Ns.X", "Ns.Y"], ["TD"] = ["Ns.Y"], ["TE"] = ["Ns.Z"] };
+        return new(CoreTests,
+            all.Where(c => only.Length == 0 || only.Contains(c.Key))
+                .Select(c => new ClassCoverage(c.Key, new Dictionary<string, IReadOnlySet<int>> { [CalcCs] = new HashSet<int> { 3 } }, c.Value.ToHashSet())).ToList(),
+            new Dictionary<string, IReadOnlySet<int>> { [CalcCs] = Enumerable.Range(3, 18).ToHashSet() },
+            new Dictionary<string, IReadOnlySet<int>>(), new HashSet<string>(),
+            new Dictionary<string, string> { [CalcCs] = ContentHash.Of(text) }, new HashSet<string> { Core },
+            ClassRanges: new Dictionary<string, IReadOnlyList<ClassRange>> { [CalcCs] = [new ClassRange("Ns.X", 3, 10), new ClassRange("Ns.Y", 12, 20)] });
+    }
+
+    private static void WriteMirror(Harness h, string rel, string text)
+    {
+        var path = h.Map.MirrorPath(rel);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+
+    /// <summary>Forgets idle signals from cycles that already finished, so the next wait is for the next cycle.</summary>
+    private static void ForgetIdle(Harness h)
+    {
+        while (h.Events.IdleSignal.Wait(0)) { }
+    }
+
+    private static async Task SaveAsync(Harness h, string rel)
+    {
+        ForgetIdle(h);
+        h.Ws.ForgetMirror();
+        h.Core.FilesChanged([Path.Combine(h.Root, rel)]);
+        await h.Events.WaitIdleAsync();
+    }
+
+    /// <summary>Five test classes in Core.Tests (A in TA ... E in TE), a covering factory that serves a full pass, and the mirror holding the original text.</summary>
+    private static async Task<(Harness H, FakeCoverageFactory Factory)> SelectiveAsync(Action<FakeTests, PathMap>? configure = null)
+    {
+        var factory = new FakeCoverageFactory { PassFor = _ => SelPass(Original()) };
+        var h = await CreateAsync(coverage: factory, configureTests: (t, map) =>
+        {
+            t.Tests[CoreTests] = [("A", TestState.Passed), ("B", TestState.Passed), ("C", TestState.Passed), ("D", TestState.Passed), ("E", TestState.Passed)];
+            foreach (var (m, c) in new[] { ("A", "TA"), ("B", "TB"), ("C", "TC"), ("D", "TD"), ("E", "TE") }) t.Classes[m] = c;
+            configure?.Invoke(t, map);
+        });
+        WriteMirror(h, CalcCs, Original());
+        h.Ws.PreviousOf = _ => Original();
+        Drain(h);
+        ForgetIdle(h);
+        h.Ws.ForgetMirror();
+        return (h, factory);
+    }
+
+    [TestMethod]
+    public async Task An_edit_in_one_production_class_runs_only_the_tests_hitting_it()
+    {
+        var (h, factory) = await SelectiveAsync();
+        var edited = Changed(Original(), 5);
+        WriteMirror(h, CalcCs, edited);
+        factory.PassFor = _ => SelPass(edited, "TA", "TC");
+
+        await SaveAsync(h, CalcCs);
+
+        CollectionAssert.AreEquivalent(new[] { Key("TA", "A"), Key("TC", "C") }, h.Tests.Executed.ToArray());
+        Assert.IsFalse(h.Events.Results.Any(r => r.Id.Key == Key("TB", "B")), "tests of classes that did not run are left alone");
+    }
+
+    [TestMethod]
+    public async Task A_selective_run_merges_its_coverage_and_the_next_edit_still_selects()
+    {
+        var (h, factory) = await SelectiveAsync();
+        var first = Changed(Original(), 5);
+        WriteMirror(h, CalcCs, first);
+        factory.PassFor = _ => SelPass(first, "TA", "TC");
+        await SaveAsync(h, CalcCs);
+        Assert.IsFalse(h.Events.CoverageUpdates.Last().Single().Stale, "the merged pass is fresh");
+        Drain(h);
+
+        var second = Changed(first, 14);
+        WriteMirror(h, CalcCs, second);
+        h.Ws.PreviousOf = _ => first;
+        factory.PassFor = _ => SelPass(second, "TB", "TC", "TD");
+        await SaveAsync(h, CalcCs);
+
+        CollectionAssert.AreEquivalent(new[] { Key("TB", "B"), Key("TC", "C"), Key("TD", "D") }, h.Tests.Executed.ToArray());
+    }
+
+    [TestMethod]
+    public async Task A_failed_partial_coverage_run_makes_the_next_edit_run_the_whole_project()
+    {
+        var (h, factory) = await SelectiveAsync();
+        var first = Changed(Original(), 5);
+        WriteMirror(h, CalcCs, first);
+        factory.PassFor = _ => null;
+        await SaveAsync(h, CalcCs);
+        Drain(h);
+
+        var second = Changed(first, 14);
+        WriteMirror(h, CalcCs, second);
+        h.Ws.PreviousOf = _ => first;
+        factory.PassFor = _ => SelPass(second);
+        await SaveAsync(h, CalcCs);
+
+        Assert.AreEqual(5, h.Tests.Executed.Count, "the pass was left stale, so every test ran");
+    }
+
+    [TestMethod]
+    public async Task An_interrupted_cycle_hands_the_first_previous_text_to_the_next()
+    {
+        var (h, factory) = await SelectiveAsync();
+        var one = Changed(Original(), 14);
+        var two = Changed(one, 5);
+        var asked = 0;
+        h.Ws.PreviousOf = _ => asked++ == 0 ? Original() : one;
+        var gated = false;
+        h.Ws.SyncGate = ct => { if (gated) return Task.CompletedTask; gated = true; return Task.Delay(Timeout.Infinite, ct); };
+        WriteMirror(h, CalcCs, one);
+        h.Core.FilesChanged([Abs(h, CalcCs)]);
+        for (var i = 0; i < 100 && !h.Ws.Calls.Any(c => c.StartsWith("sync:", StringComparison.Ordinal)); i++) await Task.Delay(50);
+        WriteMirror(h, CalcCs, two);
+        factory.PassFor = _ => SelPass(two, "TA", "TB", "TC", "TD");
+
+        await SaveAsync(h, CalcCs);
+
+        CollectionAssert.AreEquivalent(new[] { Key("TA", "A"), Key("TB", "B"), Key("TC", "C"), Key("TD", "D") }, h.Tests.Executed.ToArray(),
+            "both edits count (line 14 is in Ns.Y, line 5 in Ns.X), and TE hits neither");
+    }
+
+    [TestMethod]
+    public async Task A_reconcile_runs_the_whole_project()
+    {
+        var (h, _) = await SelectiveAsync();
+        WriteMirror(h, CalcCs, Changed(Original(), 5));
+        h.Ws.ReconcileResult = [CalcCs];
+
+        h.Core.FilesChanged(Enumerable.Range(0, EngineCore.ReconcileThreshold + 1).Select(i => Abs(h, $"src/Other/F{i}.cs")).ToList());
+        await h.Events.WaitIdleAsync();
+
+        Assert.AreEqual(5, h.Tests.Executed.Count);
+    }
+
+    [TestMethod]
+    public async Task A_failing_test_class_is_rerun_with_the_selection()
+    {
+        var (h, factory) = await SelectiveAsync();
+        h.Tests.Tests[CoreTests] = [("A", TestState.Passed), ("B", TestState.Failed), ("C", TestState.Passed), ("D", TestState.Passed), ("E", TestState.Passed)];
+        h.Core.RunAll();
+        await h.Events.WaitIdleAsync();
+        Drain(h);
+        var edited = Changed(Original(), 5);
+        WriteMirror(h, CalcCs, edited);
+        factory.PassFor = _ => SelPass(edited, "TA", "TB", "TC");
+
+        await SaveAsync(h, CalcCs);
+
+        CollectionAssert.AreEquivalent(new[] { Key("TA", "A"), Key("TB", "B"), Key("TC", "C") }, h.Tests.Executed.ToArray(), "TB failed earlier; TD never hit Ns.X");
+    }
+
+    [TestMethod]
+    public async Task An_edited_test_file_reruns_only_the_classes_declared_in_it()
+    {
+        var (h, factory) = await SelectiveAsync((t, map) => t.FilePaths["A"] = map.RepoPath("tests/Core.Tests/CalcTests.cs"));
+        factory.PassFor = _ => SelPass(Original(), "TA");
+
+        await SaveAsync(h, "tests/Core.Tests/CalcTests.cs");
+
+        CollectionAssert.AreEquivalent(new[] { Key("TA", "A") }, h.Tests.Executed.ToArray());
+    }
+
+    [TestMethod]
+    public async Task A_new_test_file_with_no_known_class_runs_the_whole_project()
+    {
+        var (h, _) = await SelectiveAsync();
+
+        await SaveAsync(h, "tests/Core.Tests/Brand.cs");
+
+        Assert.AreEqual(5, h.Tests.Executed.Count);
     }
 }

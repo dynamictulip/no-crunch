@@ -2,6 +2,7 @@ using NoCrunch.Engine.Build;
 using NoCrunch.Engine.Coverage;
 using NoCrunch.Engine.Graph;
 using NoCrunch.Engine.Layout;
+using NoCrunch.Engine.Selection;
 using NoCrunch.Engine.Testing;
 using NoCrunch.Engine.Workspace;
 
@@ -266,11 +267,12 @@ public sealed class EngineCore(
         var synced = new HashSet<string>(snap.SyncedRel, StringComparer.Ordinal);
         // How far the cycle got, so an interrupted or failed cycle hands on only what it hadn't finished.
         var progress = new CycleProgress();
+        var previousText = new Dictionary<string, string?>(snap.PreviousText, StringComparer.Ordinal);
         try
         {
             await events.StateChanged(EngineState.Syncing, 0);
             if (snap.Reconcile) synced.UnionWith(await workspace.ReconcileAsync(ct, synced));
-            else if (snap.Files.Count > 0) synced.UnionWith(await workspace.SyncAsync(snap.Files.ToList(), ct, synced));
+            else if (snap.Files.Count > 0) synced.UnionWith(await workspace.SyncAsync(snap.Files.ToList(), ct, synced, previousText));
             if (snap.Initialize) await workspace.InitializeAsync(ct);
             progress.Synced = true;
 
@@ -297,8 +299,12 @@ public sealed class EngineCore(
 
             ExclusionSet exclusions;
             lock (_lock) exclusions = _exclusions;
+            var notes = new List<string>();
+            // A reconcile compares everything and doesn't say what the edits were: no selection.
+            Func<string, IReadOnlySet<string>?>? select = snap.Reconcile ? null : p => SelectClasses(p, graph, synced, previousText, notes);
             plan = CyclePlanner.Plan(new CycleRequest(snap.Projects, synced, snap.All, snap.ManualKeys, snap.RerunKeys),
-                graph, exclusions, _unhealthy, _builtThisSession, _results.FailingProjects());
+                graph, exclusions, _unhealthy, _builtThisSession, _results.FailingProjects(), select);
+            foreach (var note in notes) await events.Log("info", note);
             if (plan.IsEmpty)
             {
                 await events.StateChanged(EngineState.Idle, 0);
@@ -306,7 +312,7 @@ public sealed class EngineCore(
             }
             lock (_lock) _cycleProjects = plan.CycleProjects;
 
-            var stale = _results.MarkStale(plan.Stale);
+            var stale = _results.MarkStale(plan.Stale, plan.Selected);
             if (stale.Count > 0) await events.TestResults(stale);
             if (_coverage.MarkStale(plan.Stale)) await SendCoverageAsync(graph);
             await events.StateChanged(EngineState.Building, plan.Build.Count);
@@ -362,17 +368,72 @@ public sealed class EngineCore(
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            Requeue(snap, plan, synced, needGraph, restore, progress);
+            Requeue(snap, plan, synced, needGraph, restore, progress, previousText);
         }
         catch (Exception ex)
         {
-            Requeue(snap, plan, synced, needGraph, restore, progress);
+            Requeue(snap, plan, synced, needGraph, restore, progress, previousText);
             var delay = _nextRetry ?? RetryDelay;
             _nextRetry = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, TimeSpan.FromMinutes(5).Ticks));
             await events.Log("error", $"Cycle failed; retrying in {delay.TotalSeconds:0.#}s: " + map.RewriteText(ex.ToString()));
             await events.StateChanged(EngineState.Idle, 0);
             _ = Task.Delay(delay, _stop.Token).ContinueWith(t => { if (!t.IsCanceled) Signal(); }, TaskScheduler.Default);
         }
+    }
+
+    /// <summary>
+    /// The test classes of a test project to run for the files changed this cycle, or null to run the whole project.
+    /// Runs while planning, before the cycle marks any coverage stale.
+    /// </summary>
+    private IReadOnlySet<string>? SelectClasses(string testProject, ProjectGraph graph, IReadOnlySet<string> changed,
+        IReadOnlyDictionary<string, string?> previousText, List<string> notes)
+    {
+        var covered = graph.WithReferences([testProject]);
+        var productionEdits = new List<FileEdit>();
+        var editedTestClasses = new HashSet<string>(StringComparer.Ordinal);
+        IReadOnlySet<string>? Whole(string reason)
+        {
+            notes.Add($"Running every test in {testProject}: {reason}.");
+            return null;
+        }
+
+        foreach (var rel in changed)
+        {
+            if (ProjectGraph.IsGlobalBuildFile(rel)) return Whole($"{rel} affects the whole build");
+            var owners = graph.OwnersOf(rel);
+            if (!owners.Overlaps(covered)) continue;
+            var isCSharp = rel.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+            if (owners.Contains(testProject))
+            {
+                if (!isCSharp) return Whole($"{rel} is not C#");
+                var classes = _results.TestClassesDeclaredIn(testProject, map.RepoPath(rel));
+                if (classes.Count == 0) return Whole($"no known test class is declared in {rel}");
+                editedTestClasses.UnionWith(classes);
+                continue;
+            }
+            string text = "";
+            if (isCSharp)
+            {
+                try { text = File.ReadAllText(map.MirrorPath(rel), System.Text.Encoding.UTF8); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return Whole($"{rel} could not be read"); }
+            }
+            productionEdits.Add(new FileEdit(rel, previousText.GetValueOrDefault(rel), text));
+        }
+
+        string? CurrentHash(string rel)
+        {
+            try { return ContentHash.OfFile(map.MirrorPath(rel)); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        }
+
+        var selection = TestSelector.Select(_coverage.PassFor(testProject), productionEdits, editedTestClasses,
+            _results.FailingClasses(testProject), CurrentHash);
+        if (selection is TestSelection.Classes selected)
+        {
+            notes.Add($"Running {selected.TestClasses.Count} test class(es) in {testProject}: {string.Join(", ", selected.TestClasses.Order(StringComparer.Ordinal))}.");
+            return selected.TestClasses;
+        }
+        return Whole(((TestSelection.Whole)selection).Reason);
     }
 
     /// <summary>How far a cycle got. <see cref="Done"/> is guarded by <see cref="_lock"/>.</summary>
@@ -387,10 +448,11 @@ public sealed class EngineCore(
     /// <summary>Hands everything an interrupted or failed cycle had not finished to the next cycle.</summary>
     /// <param name="plan">The cycle's plan, or null if it stopped before planning.</param>
     private void Requeue(Pending snap, CyclePlan? plan, IEnumerable<string> synced, bool needGraph, bool restore,
-        CycleProgress progress)
+        CycleProgress progress, IReadOnlyDictionary<string, string?> previousText)
     {
         lock (_lock)
         {
+            foreach (var (file, text) in previousText) _pending.PreviousText.TryAdd(file, text);
             var done = progress.Done;
             _pending.Projects.UnionWith((plan?.Build ?? snap.Projects).Where(p => !done.Contains(p)));
             // Once planned, the changed files, "run all" and the requested tests are already reflected in the plan.
@@ -466,12 +528,13 @@ public sealed class EngineCore(
     {
         var first = true;
         var manualOnly = plan.ManualOnly.Contains(project.RepoRelativePath);
-        var run = _results.StartRun(project.RepoRelativePath, plan.RunKeys, manualKeys, manualOnly);
+        plan.Selected.TryGetValue(project.RepoRelativePath, out var selectedClasses);
+        var run = _results.StartRun(project.RepoRelativePath, plan.RunKeys, manualKeys, manualOnly, selectedClasses);
         var outcome = await tests.RunAsync(project,
             id =>
             {
                 if (run.IsRequested(id)) return true;
-                if (manualOnly) return false;
+                if (manualOnly || (selectedClasses is not null && !run.IsSelected(id))) return false;
                 lock (_lock) return !_exclusions.IsExcluded(id);
             },
             async raw =>
@@ -481,7 +544,7 @@ public sealed class EngineCore(
                 {
                     first = false;
                     var discovered = run.Discovered(raw);
-                    if (manualOnly) await events.TestResults(discovered);
+                    if (manualOnly || selectedClasses is not null) await events.TestResults(discovered);
                     else await events.TestsDiscovered(project.RepoRelativePath, discovered);
                 }
                 else await events.TestResults(run.Updated(raw));
@@ -495,7 +558,8 @@ public sealed class EngineCore(
         }
         if (!ct.IsCancellationRequested && outcome.Status == ProjectRunStatus.Completed && coverage?.Pass is { } pass)
         {
-            _coverage.Replace(pass);
+            if (selectedClasses is not null) _coverage.Merge(pass, selectedClasses);
+            else _coverage.Replace(pass);
             await SendCoverageAsync(graph);
         }
         if (!ct.IsCancellationRequested) await events.ProjectRunFinished(outcome);
@@ -510,6 +574,11 @@ public sealed class EngineCore(
         public HashSet<string> FilesRel { get; } = new(StringComparer.Ordinal);
         /// <summary>Repo-relative paths already copied into the mirror whose projects still need building.</summary>
         public HashSet<string> SyncedRel { get; } = new(StringComparer.Ordinal);
+        /// <summary>
+        /// A C# file's text in the mirror before the first sync of it that no finished cycle has accounted for (null: it was
+        /// not there). The oldest one is kept, so a selective run sees every edit since the last run.
+        /// </summary>
+        public Dictionary<string, string?> PreviousText { get; } = new(StringComparer.Ordinal);
         public HashSet<string> Projects { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ManualKeys { get; } = new(StringComparer.Ordinal);
         /// <summary>Tests to run once as part of normal (automatic) testing, e.g. just re-included.</summary>

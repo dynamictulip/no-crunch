@@ -37,6 +37,20 @@ internal sealed class ResultBook
             return _results.Values.Where(r => r.State == TestState.Failed).Select(r => r.Id.Project).ToHashSet(StringComparer.Ordinal);
     }
 
+    /// <summary>The test classes of the project that have a failing test.</summary>
+    public IReadOnlySet<string> FailingClasses(string project)
+    {
+        lock (_lock)
+            return _results.Values.Where(r => r.Id.Project == project && r.State == TestState.Failed).Select(r => ClassOf(r.Id)).ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>The test classes of the project with a test declared in this file (<paramref name="repoPath"/> as results report it).</summary>
+    public IReadOnlySet<string> TestClassesDeclaredIn(string project, string repoPath)
+    {
+        lock (_lock)
+            return _results.Values.Where(r => r.Id.Project == project && r.FilePath == repoPath).Select(r => ClassOf(r.Id)).ToHashSet(StringComparer.Ordinal);
+    }
+
     /// <summary>Marks the results of these projects stale (their code changed). Returns the ones that changed.</summary>
     public IReadOnlyList<TestResultUpdate> MarkStale(IReadOnlySet<string> projects) =>
         MarkStale(projects, new Dictionary<string, IReadOnlySet<string>>());
@@ -95,6 +109,8 @@ internal sealed class ResultBook
         private readonly IReadOnlySet<string> _manualKeys;
         private readonly bool _manualOnly;
         private readonly IReadOnlySet<string>? _selected;
+        /// <summary>For a selective run: the tests this project already had, so a test it has never seen still runs.</summary>
+        private readonly HashSet<string> _known = new(StringComparer.Ordinal);
         private readonly HashSet<string> _runUids;
         private readonly HashSet<string> _manualUids;
         // Theories whose data rows can't be listed up front (e.g. xUnit with non-serialisable data) are discovered once,
@@ -114,6 +130,8 @@ internal sealed class ResultBook
             // Asking for one theory row runs the whole theory: rows share the theory's UID, and only the UID can be run.
             lock (book._lock)
             {
+                if (selectedClasses is not null)
+                    _known.UnionWith(book._results.Values.Where(r => r.Id.Project == project).Select(r => r.Id.Key));
                 _runUids = book.UidsOf(runKeys);
                 _manualUids = book.UidsOf(manualKeys);
             }
@@ -122,8 +140,8 @@ internal sealed class ResultBook
         /// <summary>Whether the test was asked for (by hand, or re-included), so runs even if excluded.</summary>
         public bool IsRequested(TestId id) => _runKeys.Contains(id.Key) || _runUids.Contains(id.Uid);
 
-        /// <summary>Whether the test is in a selected class of a selective run.</summary>
-        public bool IsSelected(TestId id) => _selected?.Contains(ClassOf(id)) == true;
+        /// <summary>Whether a selective run runs the test: it is in a selected class, or the project had no result for it before.</summary>
+        public bool IsSelected(TestId id) => _selected is not null && (_selected.Contains(ClassOf(id)) || !_known.Contains(id.Key));
 
         /// <summary>The run covers only some tests, so the others keep their results.</summary>
         private bool Partial => _manualOnly || _selected is not null;

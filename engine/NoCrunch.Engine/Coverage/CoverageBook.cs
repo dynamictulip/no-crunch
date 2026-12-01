@@ -72,7 +72,8 @@ public sealed class CoverageBook
                 .Where(f => !existing.FileHashes.TryGetValue(f.Key, out var old) || old != f.Value)
                 .Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
 
-            var classes = existing.Classes.Where(c => !rerunClasses.Contains(c.TestClass))
+            var ran = partial.Classes.Select(c => c.TestClass).ToHashSet(StringComparer.Ordinal);
+            var classes = existing.Classes.Where(c => !rerunClasses.Contains(c.TestClass) && !ran.Contains(c.TestClass))
                 .Select(c => c with { Files = c.Files.Where(f => !changed.Contains(f.Key)).ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal) })
                 .Concat(partial.Classes).ToList();
 

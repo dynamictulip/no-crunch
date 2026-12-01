@@ -57,6 +57,17 @@ public class CoverageBookTests
     }
 
     [TestMethod]
+    public void Merge_replaces_a_class_that_ran_even_when_it_was_not_listed_as_rerun()
+    {
+        var book = BookWith(Pass(classes: Class("A", [1, 2, 3], [1, 2])));
+
+        book.Merge(Pass(classes: Class("A", [1, 2, 3], [3])), new HashSet<string>());
+
+        Assert.AreEqual(1, book.PassFor("tests/T1.csproj")!.Classes.Count(c => c.TestClass == "A"));
+        CollectionAssert.AreEqual(new[] { 3 }, Markup(book).Single().Passing.ToArray());
+    }
+
+    [TestMethod]
     public void Merge_without_an_existing_pass_is_ignored()
     {
         var book = new CoverageBook();
