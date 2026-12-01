@@ -19,7 +19,8 @@ public class EngineServerTests
     private sealed class ParkedWorkspace : IWorkspaceStrategy
     {
         public async Task InitializeAsync(CancellationToken ct) => await Task.Delay(Timeout.Infinite, ct);
-        public Task<IReadOnlyCollection<string>> SyncAsync(IReadOnlyCollection<string> changedRepoPaths, CancellationToken ct, ISet<string>? progress = null) =>
+        public Task<IReadOnlyCollection<string>> SyncAsync(IReadOnlyCollection<string> changedRepoPaths, CancellationToken ct, ISet<string>? progress = null,
+            IDictionary<string, string?>? previousText = null) =>
             Task.FromResult<IReadOnlyCollection<string>>([]);
         public Task<IReadOnlyCollection<string>> ReconcileAsync(CancellationToken ct, ISet<string>? progress = null) =>
             Task.FromResult<IReadOnlyCollection<string>>([]);

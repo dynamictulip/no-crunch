@@ -22,7 +22,8 @@ public sealed class SharedMirrorWorkspace(RepoLayout layout, PathMap map) : IWor
         await ReconcileAsync(ct);
     }
 
-    public Task<IReadOnlyCollection<string>> SyncAsync(IReadOnlyCollection<string> changedRepoPaths, CancellationToken ct, ISet<string>? progress = null)
+    public Task<IReadOnlyCollection<string>> SyncAsync(IReadOnlyCollection<string> changedRepoPaths, CancellationToken ct, ISet<string>? progress = null,
+        IDictionary<string, string?>? previousText = null)
     {
         var changed = new ProgressSet(progress);
         foreach (var repoPath in changedRepoPaths)
@@ -43,7 +44,7 @@ public sealed class SharedMirrorWorkspace(RepoLayout layout, PathMap map) : IWor
             var src = map.RepoPath(rel);
             var dst = map.MirrorPath(rel);
             if (Directory.Exists(src)) ReconcileDir(src, dst, changed, ct);
-            else if (File.Exists(src)) SyncFile(src, dst, rel, changed);
+            else if (File.Exists(src)) { RememberPreviousText(dst, rel, previousText); SyncFile(src, dst, rel, changed); }
             else if (Directory.Exists(dst)) { if (_ignored.IgnoredAmong([rel]).Count == 0) DeleteMirrorDir(dst, changed); }
             else DeleteMirrorFile(dst, rel, changed);
         }
@@ -147,6 +148,13 @@ public sealed class SharedMirrorWorkspace(RepoLayout layout, PathMap map) : IWor
 
     private static bool IsSameOrUnder(string path, string dir) =>
         path.Equals(dir, PathComparison) || path.StartsWith(Path.TrimEndingDirectorySeparator(dir) + Path.DirectorySeparatorChar, PathComparison);
+
+    private static void RememberPreviousText(string mirrorFile, string rel, IDictionary<string, string?>? previousText)
+    {
+        if (previousText is null || !rel.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || previousText.ContainsKey(rel)) return;
+        try { previousText[rel] = File.Exists(mirrorFile) ? File.ReadAllText(mirrorFile, System.Text.Encoding.UTF8) : null; }
+        catch (IOException) { }
+    }
 
     /// <summary>Copies one repo file into the mirror. Returns false if the repo file vanished before it could be
     /// read, in which case its mirror copy is removed as for any deletion.</summary>

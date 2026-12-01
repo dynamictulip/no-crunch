@@ -34,7 +34,8 @@ public class EngineCoreTests
 
         public Task InitializeAsync(CancellationToken ct) { Calls.Enqueue("init"); return Task.CompletedTask; }
 
-        public async Task<IReadOnlyCollection<string>> SyncAsync(IReadOnlyCollection<string> paths, CancellationToken ct, ISet<string>? progress = null)
+        public async Task<IReadOnlyCollection<string>> SyncAsync(IReadOnlyCollection<string> paths, CancellationToken ct, ISet<string>? progress = null,
+            IDictionary<string, string?>? previousText = null)
         {
             Calls.Enqueue("sync:" + string.Join(",", paths.Order()));
             // Like the real mirror: a file already copied with the same content is not reported again.

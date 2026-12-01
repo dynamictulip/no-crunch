@@ -86,6 +86,64 @@ public class SharedMirrorWorkspaceTests
     }
 
     [TestMethod]
+    public async Task Sync_reports_the_previous_text_of_a_changed_cs_file()
+    {
+        var (root, layout, ws) = Setup();
+        await ws.InitializeAsync(CancellationToken.None);
+        var before = File.ReadAllText(Path.Combine(layout.MirrorRoot, "src/App/Program.cs"));
+        Write(root, "src/App/Program.cs", "class P { int x; }");
+        var previous = new Dictionary<string, string?>();
+
+        await ws.SyncAsync([Path.Combine(root, "src/App/Program.cs")], CancellationToken.None, previousText: previous);
+
+        Assert.AreEqual(before, previous["src/App/Program.cs"]);
+    }
+
+    [TestMethod]
+    public async Task Sync_reports_null_previous_text_for_a_new_file()
+    {
+        var (root, _, ws) = Setup();
+        await ws.InitializeAsync(CancellationToken.None);
+        Write(root, "src/App/New.cs", "class N {}");
+        var previous = new Dictionary<string, string?>();
+
+        await ws.SyncAsync([Path.Combine(root, "src/App/New.cs")], CancellationToken.None, previousText: previous);
+
+        Assert.IsTrue(previous.ContainsKey("src/App/New.cs"));
+        Assert.IsNull(previous["src/App/New.cs"]);
+    }
+
+    [TestMethod]
+    public async Task Sync_keeps_the_first_previous_text_when_called_twice()
+    {
+        var (root, layout, ws) = Setup();
+        await ws.InitializeAsync(CancellationToken.None);
+        var before = File.ReadAllText(Path.Combine(layout.MirrorRoot, "src/App/Program.cs"));
+        var previous = new Dictionary<string, string?>();
+        var path = Path.Combine(root, "src/App/Program.cs");
+
+        Write(root, "src/App/Program.cs", "class P { int one; }");
+        await ws.SyncAsync([path], CancellationToken.None, previousText: previous);
+        Write(root, "src/App/Program.cs", "class P { int two; }");
+        await ws.SyncAsync([path], CancellationToken.None, previousText: previous);
+
+        Assert.AreEqual(before, previous["src/App/Program.cs"]);
+    }
+
+    [TestMethod]
+    public async Task Sync_ignores_non_cs_files_for_previous_text()
+    {
+        var (root, _, ws) = Setup();
+        await ws.InitializeAsync(CancellationToken.None);
+        Write(root, "src/App/appsettings.Development.json", "{ \"changed\": true }");
+        var previous = new Dictionary<string, string?>();
+
+        await ws.SyncAsync([Path.Combine(root, "src/App/appsettings.Development.json")], CancellationToken.None, previousText: previous);
+
+        Assert.AreEqual(0, previous.Count);
+    }
+
+    [TestMethod]
     public async Task Sync_ignores_unchanged_content_and_excluded_paths()
     {
         var (root, _, ws) = Setup();
