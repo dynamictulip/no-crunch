@@ -1288,4 +1288,81 @@ public class EngineCoreTests
 
         Assert.AreEqual(5, h.Tests.Executed.Count);
     }
+
+    // ---- idle full run -------------------------------------------------------------------------------------
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string what)
+    {
+        for (var i = 0; i < 200 && !condition(); i++) await Task.Delay(50);
+        Assert.IsTrue(condition(), what);
+    }
+
+    private static bool FullRunHappened(Harness h) => h.Tests.Executed.Contains(Key("TE", "E"));
+
+    [TestMethod]
+    public async Task Idle_after_a_selective_run_triggers_a_full_run()
+    {
+        var (h, factory) = await SelectiveAsync();
+        h.Core.IdleFullRun = TimeSpan.FromMilliseconds(400);
+        var edited = Changed(Original(), 5);
+        WriteMirror(h, CalcCs, edited);
+        factory.PassFor = _ => SelPass(edited, "TA", "TC");
+
+        await SaveAsync(h, CalcCs);
+        Assert.IsFalse(FullRunHappened(h), "the selective run does not include TE");
+
+        await WaitUntilAsync(() => FullRunHappened(h), "a full run follows once nothing has been saved for the idle period");
+    }
+
+    [TestMethod]
+    public async Task No_full_run_when_nothing_selective_ran_since_the_last_full_pass()
+    {
+        var (h, _) = await SelectiveAsync();
+        h.Core.IdleFullRun = TimeSpan.FromMilliseconds(300);
+        await SaveAsync(h, "tests/Core.Tests/Brand.cs");   // no known class: the whole project ran, not a selection
+        Drain(h);
+
+        await Task.Delay(1500);
+
+        Assert.AreEqual(0, h.Tests.Executed.Count);
+    }
+
+    [TestMethod]
+    public async Task A_save_restarts_the_idle_clock()
+    {
+        var (h, factory) = await SelectiveAsync();
+        h.Core.IdleFullRun = TimeSpan.FromMilliseconds(1200);
+        var text = Original();
+        for (var i = 0; i < 4; i++)
+        {
+            var previous = text;
+            text = Changed(text, 5 + i);   // a different line each time: Ns.X spans lines 3-10
+            WriteMirror(h, CalcCs, text);
+            h.Ws.PreviousOf = _ => previous;
+            factory.PassFor = _ => SelPass(text, "TA", "TC");
+            await SaveAsync(h, CalcCs);
+            await Task.Delay(500);
+        }
+
+        Assert.IsFalse(FullRunHappened(h), "saves every ~600 ms kept pushing the 1200 ms idle clock back");
+        await WaitUntilAsync(() => FullRunHappened(h), "after the last save the idle run happens");
+    }
+
+    [TestMethod]
+    public async Task A_paused_engine_does_not_run_everything_until_resumed()
+    {
+        var (h, factory) = await SelectiveAsync();
+        h.Core.IdleFullRun = TimeSpan.FromMilliseconds(300);
+        var edited = Changed(Original(), 5);
+        WriteMirror(h, CalcCs, edited);
+        factory.PassFor = _ => SelPass(edited, "TA", "TC");
+        await SaveAsync(h, CalcCs);
+        h.Core.Pause();
+
+        await Task.Delay(1200);
+        Assert.IsFalse(FullRunHappened(h), "paused");
+
+        h.Core.Resume();
+        await WaitUntilAsync(() => FullRunHappened(h), "resuming restarts the idle clock and the full run follows");
+    }
 }

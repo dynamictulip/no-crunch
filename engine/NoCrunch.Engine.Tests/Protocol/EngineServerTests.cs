@@ -139,4 +139,17 @@ public class EngineServerTests
         Assert.IsNull(EngineServer.TestTimeout(zero));
         Assert.AreEqual(TimeSpan.FromSeconds(5), EngineServer.TestTimeout(five));
     }
+
+    [TestMethod]
+    public void Idle_full_run_is_300_seconds_when_absent_and_off_when_zero()
+    {
+        var options = EngineServer.CreateFormatter().JsonSerializerOptions;
+        var absent = JsonSerializer.Deserialize<InitializeParams>("""{"solutionPath":"/s.slnx","maxParallel":0,"debounceMs":0}""", options)!;
+        var zero = JsonSerializer.Deserialize<InitializeParams>("""{"solutionPath":"/s.slnx","maxParallel":0,"debounceMs":0,"idleFullRunSeconds":0}""", options)!;
+        var sixty = JsonSerializer.Deserialize<InitializeParams>("""{"solutionPath":"/s.slnx","maxParallel":0,"debounceMs":0,"idleFullRunSeconds":60}""", options)!;
+
+        Assert.AreEqual(TimeSpan.FromSeconds(300), EngineServer.IdleFullRun(absent));
+        Assert.IsNull(EngineServer.IdleFullRun(zero));
+        Assert.AreEqual(TimeSpan.FromSeconds(60), EngineServer.IdleFullRun(sixty));
+    }
 }

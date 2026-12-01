@@ -44,12 +44,21 @@ public sealed class EngineCore(
     /// <summary>Projects the running cycle builds, tests or builds against; null until it has worked them out.</summary>
     private IReadOnlySet<string>? _cycleProjects;
     private bool _paused;
+    private bool _cycleRunning;
+    /// <summary>A selective run has happened since the last cycle that ran everything.</summary>
+    private bool _selectiveSinceFull;
+    private CancellationTokenSource? _idleTimer;
     private Task? _loop;
     private TimeSpan? _nextRetry;
 
     public TimeSpan Debounce { get; set; } = TimeSpan.FromMilliseconds(300);
     /// <summary>Longest a cycle waits for changes to go quiet, so a file that never stops changing can't hold off testing.</summary>
     public TimeSpan MaxDebounce { get; set; } = TimeSpan.FromSeconds(2);
+    /// <summary>
+    /// Run every test once nothing has been saved for this long, if a selective run has happened since the last full one.
+    /// Null (or zero) = never.
+    /// </summary>
+    public TimeSpan? IdleFullRun { get; set; }
     public int MaxParallelTestProjects { get; set; } = Math.Max(1, Environment.ProcessorCount / 2);
     /// <summary>First delay before retrying a cycle that failed (e.g. restore could not reach a feed); doubles up to 5 minutes.</summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(15);
@@ -91,6 +100,7 @@ public sealed class EngineCore(
             _pending.FilesRel.UnionWith(relative);
             if (_pending.Files.Count > ReconcileThreshold) { _pending.Reconcile = true; _pending.Files.Clear(); _pending.FilesRel.Clear(); }
         }
+        ArmIdleTimer();
         Signal();
     }
 
@@ -140,6 +150,7 @@ public sealed class EngineCore(
     public void Resume()
     {
         lock (_lock) _paused = false;
+        ArmIdleTimer();
         Signal();
     }
 
@@ -149,6 +160,7 @@ public sealed class EngineCore(
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
         await _stop.CancelAsync();
+        lock (_lock) { _idleTimer?.Cancel(); _idleTimer?.Dispose(); _idleTimer = null; }
         if (_loop is not null)
         {
             try { await _loop; } catch (OperationCanceledException) { }
@@ -203,6 +215,7 @@ public sealed class EngineCore(
             }
 
             using var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            lock (_lock) _cycleRunning = true;
             var cycle = RunCycleAsync(snapshot, cycleCts.Token);
             while (await Task.WhenAny(cycle, CurrentSignal()) != cycle)
             {
@@ -214,10 +227,40 @@ public sealed class EngineCore(
             // Work that arrived during the cycle without interrupting it is waiting: start on it.
             lock (_lock)
             {
+                _cycleRunning = false;
                 _cycleProjects = null;
                 if (!_pending.IsEmpty) _wake.TrySetResult();
             }
+            ArmIdleTimer();
         }
+    }
+
+    /// <summary>(Re)starts the idle clock: when it runs out with nothing happening, everything is tested.</summary>
+    private void ArmIdleTimer()
+    {
+        CancellationTokenSource? old;
+        lock (_lock)
+        {
+            old = _idleTimer;
+            _idleTimer = null;
+            if (IdleFullRun is { } delay && delay > TimeSpan.Zero && _disposed == 0)
+            {
+                var next = _idleTimer = new CancellationTokenSource();
+                _ = Task.Delay(delay, next.Token).ContinueWith(t => { if (!t.IsCanceled) IdleElapsed(); }, TaskScheduler.Default);
+            }
+        }
+        old?.Cancel();
+        old?.Dispose();
+    }
+
+    private void IdleElapsed()
+    {
+        lock (_lock)
+        {
+            if (_disposed != 0 || _paused || _cycleRunning || !_selectiveSinceFull || !_pending.IsEmpty) return;
+            _pending.All = true;
+        }
+        Signal();
     }
 
     /// <summary>
@@ -364,6 +407,7 @@ public sealed class EngineCore(
                 await events.Log("warning", "Could not save results; they will not survive a restart: " + ex.Message);
             }
             _nextRetry = null;
+            if (snap.All) lock (_lock) _selectiveSinceFull = false;
             await events.StateChanged(EngineState.Idle, 0);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -562,6 +606,8 @@ public sealed class EngineCore(
             else _coverage.Replace(pass);
             await SendCoverageAsync(graph);
         }
+        if (!ct.IsCancellationRequested && selectedClasses is not null && outcome.Status == ProjectRunStatus.Completed)
+            lock (_lock) _selectiveSinceFull = true;
         if (!ct.IsCancellationRequested) await events.ProjectRunFinished(outcome);
         if (!ct.IsCancellationRequested && outcome.Status != ProjectRunStatus.Cancelled)
             lock (_lock) progress.Done.Add(project.RepoRelativePath);

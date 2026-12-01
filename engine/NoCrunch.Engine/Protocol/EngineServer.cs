@@ -15,7 +15,9 @@ namespace NoCrunch.Engine.Protocol;
 /// Stop a test run that reports nothing for this many seconds and fail its unfinished tests. Absent = 30; 0 = no timeout.
 /// </param>
 /// <param name="Coverage">Collect line coverage. Absent = on (when <c>dotnet-coverage</c> is available); false = off.</param>
-public sealed record InitializeParams(string SolutionPath, string? DotnetPath, int MaxParallel, int DebounceMs, int? TestTimeoutSeconds = null, bool? Coverage = null);
+/// <param name="IdleFullRunSeconds">Run every test after this many seconds without a save, once a selective run has happened. Absent = 300; 0 = never.</param>
+public sealed record InitializeParams(string SolutionPath, string? DotnetPath, int MaxParallel, int DebounceMs, int? TestTimeoutSeconds = null, bool? Coverage = null,
+    int? IdleFullRunSeconds = null);
 public sealed record InitializeResult(int ProtocolVersion, string RepoRoot, string MirrorRoot);
 public sealed record FilesChangedParams(string[] Paths);
 public sealed record SetExclusionsParams(ExclusionRule[] Rules);
@@ -101,6 +103,16 @@ public sealed class EngineServer : IEngineEvents, IAsyncDisposable
         { } s => TimeSpan.FromSeconds(s),
     };
 
+    public static readonly TimeSpan DefaultIdleFullRun = TimeSpan.FromSeconds(300);
+
+    /// <summary>The idle period the plugin asked for: absent = <see cref="DefaultIdleFullRun"/>, 0 (or less) = never.</summary>
+    internal static TimeSpan? IdleFullRun(InitializeParams p) => p.IdleFullRunSeconds switch
+    {
+        null => DefaultIdleFullRun,
+        <= 0 => null,
+        { } s => TimeSpan.FromSeconds(s),
+    };
+
     private static (EngineCore, InitializeResult) CreateCore(InitializeParams p, IEngineEvents events)
     {
         var layout = RepoLayout.Resolve(p.SolutionPath);
@@ -122,6 +134,7 @@ public sealed class EngineServer : IEngineEvents, IAsyncDisposable
             coverage, coverage is null ? null : new CoverageStore(Path.Combine(layout.StateDir, "coverage.json")));
         if (p.DebounceMs > 0) core.Debounce = TimeSpan.FromMilliseconds(p.DebounceMs);
         if (p.MaxParallel > 0) core.MaxParallelTestProjects = p.MaxParallel;
+        core.IdleFullRun = IdleFullRun(p);
         return (core, new InitializeResult(ProtocolVersion, layout.RepoRoot, layout.MirrorRoot));
     }
 
