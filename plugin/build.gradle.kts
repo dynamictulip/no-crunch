@@ -24,11 +24,13 @@ dependencies {
         local(providers.environmentVariable("RIDER_PATH").orElse(System.getProperty("user.home") + "/Applications/Rider.app"))
         // Rider's .NET run configurations implement an interface from this module (used to debug a test by name).
         bundledModule("intellij.rider.debugger.shared")
+        // Split out of the core platform in 2026.3: DefaultDebugExecutor, XDebuggerManager, XLineBreakpoint.
+        bundledModule("intellij.platform.debugger")
         testFramework(TestFrameworkType.Platform)
     }
-    testImplementation("org.junit.jupiter:junit-jupiter:5.13.4")
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testImplementation(kotlin("test"))
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.13.4")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
     testImplementation("junit:junit:4.13.2")
 }
 
